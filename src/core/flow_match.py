@@ -3,7 +3,14 @@
 背景
 ----
 现场给的水流量点位是一张 CSV：`名称, 平面坐标X, 平面坐标Y, 流量`。
-坐标与断面的 x/y 同属测量坐标系（X=北、Y=东，米）。
+
+坐标轴序
+--------
+工程断面按测量坐标系存：`x` = 北坐标、`y` = 东坐标。但现场表的
+「平面坐标X / Y」常写成数学/CAD 的「X=东、Y=北」，若直接相减会得到
+√2 倍百万米级的假距离（用 `data/` 与 `流量计算点位.csv` 实测约 391 万 m）。
+`detect_swap` 按两边坐标量级自动判定是否需要交换，`match_project(swap_xy=...)`
+按 `(Y, X)` 比较；预览对话框里另有勾选框可手动覆盖。
 
 匹配规则（用户确认，2026-12）
 ----------------------------
@@ -23,6 +30,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import statistics
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -123,9 +131,54 @@ def thalweg_xy(sec, info) -> tuple[float, float]:
     return float(sec.x[idx]), float(sec.y[idx])
 
 
+def _point_xy(p: FlowPoint, swap_xy: bool) -> tuple[float, float]:
+    """点位参与比较用的 (x, y)。`swap_xy=True` 时按 (Y, X) 取。
+
+    工程断面恒按「x=北坐标、y=东坐标」存（测量坐标系）。若点位表是
+    「平面坐标X=东、Y=北」（数学/CAD 常见），直接相减会把北坐标和东坐标
+    错位相减，距离会变成 √2 倍百万米；勾了交换就对齐了。
+    """
+    return (p.y, p.x) if swap_xy else (p.x, p.y)
+
+
+def detect_swap(project, points: Iterable[FlowPoint],
+                infos: Optional[dict] = None) -> bool:
+    """自动判定点位表 X/Y 是否与工程相反（需不需要交换）。
+
+    做法：对每个断面取深泓点（与匹配同口径），分别按「不交换」「交换」算
+    到最近点位的距离，取**中位数**。交换后中位数不到不交换的一半，才认为
+    确实反了 —— 避免两份数据本来就不在一块时被随机交换带偏。
+    """
+    pts = list(points)
+    refs: list[tuple[float, float]] = []
+    for line in project.profile_lines:
+        for sec in line.sections:
+            px, py = thalweg_xy(sec, (infos or {}).get(sec.name))
+            if px == px and py == py:
+                refs.append((px, py))
+    if not refs or not pts:
+        return False
+
+    def median_nearest(swap: bool) -> float:
+        best: list[float] = []
+        for px, py in refs:
+            best.append(min(
+                math.hypot(_point_xy(p, swap)[0] - px,
+                           _point_xy(p, swap)[1] - py)
+                for p in pts))
+        return statistics.median(best)
+
+    direct = median_nearest(False)
+    swapped = median_nearest(True)
+    return swapped < direct * 0.5
+
+
 def match_project(project, infos: Optional[dict], points: Iterable[FlowPoint],
-                  max_dist: float) -> list[MatchRow]:
-    """逐断面找最近点位。返回与 `project` 断面顺序一致的结果行。"""
+                  max_dist: float, swap_xy: bool = False) -> list[MatchRow]:
+    """逐断面找最近点位。返回与 `project` 断面顺序一致的结果行。
+
+    `swap_xy=True` 时，点位按 (Y, X) 与工程 (x, y) 比较（见 `_point_xy`）。
+    """
     pts = list(points)
     rows: list[MatchRow] = []
     for line in project.profile_lines:
@@ -137,7 +190,8 @@ def match_project(project, infos: Optional[dict], points: Iterable[FlowPoint],
             best_d = float("inf")
             if px == px and py == py and pts:
                 for p in pts:
-                    d = math.hypot(p.x - px, p.y - py)
+                    ex, ey = _point_xy(p, swap_xy)
+                    d = math.hypot(ex - px, ey - py)
                     if d < best_d:
                         best, best_d = p, d
 

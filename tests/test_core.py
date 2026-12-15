@@ -701,6 +701,39 @@ class TestFlowMatch(unittest.TestCase):
                                          "S2": TerrainInfo(dmin_idx=1)}, pts, 3.0)
         self.assertEqual(apply_matches(unmatched), 0)
 
+    def test_detect_swap_by_axis_order(self):
+        """工程 x=北、y=东；点位表若写成 X=东、Y=北，应自动判出要交换。"""
+        from core.flow_match import FlowPoint, detect_swap
+
+        proj = Project(profile_lines=[self._line()])
+        infos = {"S1": TerrainInfo(dmin_idx=1), "S2": TerrainInfo(dmin_idx=1)}
+        # 同约定：点位 (X, Y) 直接等于工程 (x, y)
+        same = [FlowPoint("A", 110.0, 0.0, 88.0), FlowPoint("B", 210.0, 0.0, 77.0)]
+        self.assertFalse(detect_swap(proj, same, infos))
+
+        # 轴序相反：点位写成 (Y, X) —— 交换后才对得上工程的深泓点
+        swapped_pts = [FlowPoint("A", 0.0, 110.0, 88.0),
+                       FlowPoint("B", 0.0, 210.0, 77.0)]
+        self.assertTrue(detect_swap(proj, swapped_pts, infos))
+
+    def test_match_with_swap_xy(self):
+        """swap_xy=True 时点位按 (Y, X) 与工程 (x, y) 比较。"""
+        from core.flow_match import FlowPoint, match_project
+
+        proj = Project(profile_lines=[self._line()])
+        infos = {"S1": TerrainInfo(dmin_idx=1), "S2": TerrainInfo(dmin_idx=1)}
+        # 点位表的 X=东(0)，Y=北(110/210)；交换后才对得上深泓点 (110,0)/(210,0)
+        pts = [FlowPoint("A", 0.0, 115.0, 88.0), FlowPoint("B", 0.0, 215.0, 77.0)]
+
+        rows_raw = match_project(proj, infos, pts, 50.0, swap_xy=False)
+        self.assertTrue(all(not r.ok for r in rows_raw))
+        self.assertGreater(rows_raw[0].dist, 100.0)
+
+        rows = match_project(proj, infos, pts, 50.0, swap_xy=True)
+        self.assertEqual([r.point.name for r in rows], ["A", "B"])
+        self.assertAlmostEqual(rows[0].dist, 5.0)
+        self.assertTrue(all(r.ok for r in rows))
+
 
 class TestExporter(unittest.TestCase):
 

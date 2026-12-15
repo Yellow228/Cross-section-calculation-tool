@@ -21,10 +21,12 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout,
-    QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QVBoxLayout,
+    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget,
+    QTableWidgetItem, QVBoxLayout,
 )
+
+import statistics
 
 from core import flow_match
 from core.flow_match import DEFAULT_MAX_DIST, MatchRow, read_flow_points
@@ -89,10 +91,33 @@ class FlowMatchDialog(QDialog):
         dist_row.addStretch(1)
         lay.addLayout(dist_row)
 
+        # ---- 坐标轴序 ----
+        # 工程断面按测量坐标系存「x=北、y=东」；点位表若是「X=东、Y=北」，
+        # 直接把两轴相减会得到百万米级的假距离。默认自动判定，也可手动改。
+        swap_row = QHBoxLayout()
+        self.chk_swap = QCheckBox("交换点位表 X/Y（点位表为「东/北」顺序时勾选）")
+        self.chk_swap.setToolTip(
+            "工程断面按测量坐标系存：x=北坐标、y=东坐标。\n"
+            "若点位表的「平面坐标X」其实是东坐标、「Y」是北坐标，勾选本项后\n"
+            "按 (Y, X) 匹配。打开时会按两边的坐标量级自动判定，一般不用手动改。")
+        self.chk_swap.setChecked(
+            flow_match.detect_swap(self.project, self.points, self.infos))
+        self.chk_swap.toggled.connect(self._on_swap_toggled)
+        swap_row.addWidget(self.chk_swap)
+        swap_row.addStretch(1)
+        lay.addLayout(swap_row)
+
         # ---- 汇总 ----
         self.lbl_summary = QLabel("")
         self.lbl_summary.setStyleSheet("color:#185FA5; font-weight:600;")
         lay.addWidget(self.lbl_summary)
+
+        # 坐标可能不一致时的醒目提示（默认隐藏）
+        self.lbl_warn = QLabel("")
+        self.lbl_warn.setStyleSheet("color:#A32D2D; font-weight:600;")
+        self.lbl_warn.setWordWrap(True)
+        self.lbl_warn.hide()
+        lay.addWidget(self.lbl_warn)
 
         # ---- 预览表 ----
         self.table = QTableWidget(0, len(_HEADERS))
@@ -136,7 +161,7 @@ class FlowMatchDialog(QDialog):
         try:
             self.rows = flow_match.match_project(
                 self.project, self.infos, self.points,
-                self.spin_dist.value())
+                self.spin_dist.value(), swap_xy=self.chk_swap.isChecked())
             self.table.setRowCount(len(self.rows))
             for r, row in enumerate(self.rows):
                 self._fill_row(r, row)
@@ -184,13 +209,34 @@ class FlowMatchDialog(QDialog):
         n_sec = len(self.rows)
         n_ok = sum(1 for r in self.rows if r.ok)
         n_ck = len(self.selected_rows())
+        swapped = "　｜　点位 X/Y 已对调" if self.chk_swap.isChecked() else ""
         self.lbl_summary.setText(
             f"点位 {len(self.points)} 个　｜　断面 {n_sec} 个　｜　"
-            f"匹配到 {n_ok} 个　｜　已勾选 {n_ck} 个")
+            f"匹配到 {n_ok} 个　｜　已勾选 {n_ck} 个{swapped}")
+
+        # 距离整体偏大 → 两份数据多半不在同一坐标系/投影带（或忘了勾交换）
+        dists = [r.dist for r in self.rows if r.dist == r.dist]
+        med = statistics.median(dists) if dists else float("nan")
+        if med == med and med > 1000.0:
+            swapped_now = self.chk_swap.isChecked()
+            hint = ("当前已是交换后结果，请确认两份数据在同一投影带/基准面。"
+                    if swapped_now else
+                    "若点位表是「东/北」顺序，请勾选上方「交换点位表 X/Y」。")
+            self.lbl_warn.setText(
+                f"⚠ 最近点距离中位数 {med / 1000.0:.1f} km，明显偏大——"
+                f"两份数据可能不在同一坐标系/投影带。{hint}")
+            self.lbl_warn.show()
+        else:
+            self.lbl_warn.hide()
 
     # ---------------- 交互 ----------------
 
     def _on_dist_changed(self, _v=None):
+        if self._building:
+            return
+        self._rebuild()
+
+    def _on_swap_toggled(self, _on=False):
         if self._building:
             return
         self._rebuild()
@@ -212,6 +258,13 @@ class FlowMatchDialog(QDialog):
         self.path = p
         self.points = points
         self.lbl_path.setText(p)
+        # 换表后重新按新点位自动判定一次轴序
+        self._building = True
+        try:
+            self.chk_swap.setChecked(
+                flow_match.detect_swap(self.project, self.points, self.infos))
+        finally:
+            self._building = False
         self._rebuild()
 
     def _check_all(self, on: bool):
