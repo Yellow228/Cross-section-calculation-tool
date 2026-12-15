@@ -198,6 +198,12 @@ class MainWindow(QMainWindow):
         act_import_params.setToolTip("从 CSV 格式表格导入并更新横断面的设计流量、糙率")
         act_import_params.triggered.connect(self._import_params_csv)
 
+        act_match_q = m_edit.addAction("根据地理位置匹配流量")
+        act_match_q.setToolTip(
+            "用一张流量点位表（名称/平面坐标X/平面坐标Y/流量），按各断面深泓点的"
+            "平面坐标就近匹配设计流量；先出预览表逐行确认，再写入。")
+        act_match_q.triggered.connect(self._match_flow_by_location)
+
         act_set = mb.addAction("计算设置")
         act_set.setToolTip("断面模式 / 水位步长 / 桩号原点 / 陡坡·缓坡阈值 / CSV 编码")
         act_set.triggered.connect(self.dlg_settings.popup)
@@ -1658,6 +1664,61 @@ class MainWindow(QMainWindow):
                 f"以下单元格无法解析为数字，已跳过并保留原值：\n\n{detail}\n\n"
                 f"其余数值已正常导入。")
 
+    # ---------------- 按地理位置匹配流量 ----------------
+
+    def _match_flow_by_location(self):
+        """编辑 → 根据地理位置匹配流量：选流量点位表 → 预览确认 → 写入设计流量。
+
+        ⚠ 不做"只填空值"的判断：载入时 `_fill_missing_params` 已把空的
+          设计流量物化成常量 50，分不清占位值和真值。这里交给用户在预览表
+          里逐行勾选（默认全选），所以不会误判。
+        """
+        if self.project is None:
+            QMessageBox.information(self, "提示", "请先载入数据。")
+            return
+        if not self.project.all_sections():
+            QMessageBox.information(self, "提示", "工程里没有横断面。")
+            return
+
+        start = ""
+        if getattr(self, "current_path", None):
+            start = os.path.dirname(self.current_path)
+        elif getattr(self, "data_dir", None):
+            start = self.data_dir
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择流量点位表", start, "CSV 文件 (*.csv)")
+        if not path:
+            return
+
+        from core.flow_match import read_flow_points
+        try:
+            points = read_flow_points(path)
+        except Exception as e:                       # noqa: BLE001
+            QMessageBox.critical(self, "读取失败", str(e))
+            return
+
+        from .flow_match_dialog import FlowMatchDialog
+        dlg = FlowMatchDialog(self.project, self.infos, points, path, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        rows = dlg.selected_rows()
+        if not rows:
+            return
+
+        from core.flow_match import apply_matches
+        changed = apply_matches(rows)
+
+        self._recalc()
+        # 参数面板显示的是当前断面的设计流量，必须同步，否则看着像没生效
+        ln = self._current_line()
+        row = self.lst_secs.currentRow()
+        if ln is not None and 0 <= row < len(ln.sections):
+            self.param_panel.set_current(ln.sections[row])
+        self._set_dirty(True)
+        self.lbl_status.setText(
+            f"已按地理位置写入 {len(rows)} 个断面的设计流量（其中 {changed} 个断面的值发生变化）。")
 
     # ---------------- 导出 ----------------
     def _export(self):

@@ -603,6 +603,105 @@ class TestProfileViewX(unittest.TestCase):
             self.assertEqual(sec_x, [0.0, 67.0])           # line.chainage
 
 
+class TestFlowMatch(unittest.TestCase):
+    """按地理位置匹配流量：深泓点平面坐标 → 最近点位，超出最大距离不算匹配。"""
+
+    @staticmethod
+    def _write_csv(path, rows, encoding):
+        import csv
+        with open(path, "w", encoding=encoding, newline="") as f:
+            csv.writer(f).writerows(rows)
+
+    @staticmethod
+    def _line() -> ProfileLine:
+        """两个断面，深泓点分别在 (110, 0)、(210, 0)。
+
+        注意 z 的最低点在索引 1，但 `TerrainInfo.dmin_idx` 可以不是它——
+        匹配必须用**套用人工覆盖之后**的索引（见 test_thalweg_uses_effective_index）。
+        """
+        s1 = Section(name="S1", x=[100.0, 110.0, 120.0], y=[0.0, 0.0, 0.0],
+                     s=[0.0, 10.0, 20.0], z=[10.0, 5.0, 8.0],
+                     params=SectionParams(name="S1", design_q=50.0))
+        s2 = Section(name="S2", x=[200.0, 210.0, 220.0], y=[0.0, 0.0, 0.0],
+                     s=[0.0, 10.0, 20.0], z=[9.0, 4.0, 7.0],
+                     params=SectionParams(name="S2", design_q=50.0))
+        return ProfileLine(name="L", sections=[s1, s2], chainage=[0.0, 100.0])
+
+    def test_read_gbk_and_utf8(self):
+        """现场表常是 GBK，项目导出是 utf-8-sig，两种都要能读。"""
+        import tempfile
+        from core.flow_match import read_flow_points
+
+        rows = [["名称", "平面坐标X", "平面坐标Y", "流量"],
+                ["p1", "100.5", "200.5", "12.5"],
+                ["p2", "110", "210", "30"]]
+        with tempfile.TemporaryDirectory() as td:
+            for enc in ("gbk", "utf-8-sig"):
+                p = os.path.join(td, "pts_" + enc + ".csv")
+                self._write_csv(p, rows, enc)
+                pts = read_flow_points(p)
+                self.assertEqual([x.name for x in pts], ["p1", "p2"])
+                self.assertAlmostEqual(pts[0].x, 100.5)
+                self.assertAlmostEqual(pts[1].q, 30.0)
+
+    def test_bad_header_rejected(self):
+        import tempfile
+        from core.flow_match import read_flow_points
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "bad.csv")
+            self._write_csv(p, [["名字", "X", "Y", "Q"], ["a", "1", "2", "3"]],
+                            "utf-8-sig")
+            with self.assertRaises(ValueError):
+                read_flow_points(p)
+
+    def test_thalweg_uses_effective_index(self):
+        from core.flow_match import thalweg_xy
+
+        s1 = self._line().sections[0]
+        self.assertEqual(thalweg_xy(s1, TerrainInfo(dmin_idx=2)), (120.0, 0.0))
+        # info 缺失时回退到"高程最低的测点"（索引 1）
+        self.assertEqual(thalweg_xy(s1, None), (110.0, 0.0))
+
+    def test_nearest_and_max_distance(self):
+        from core.flow_match import FlowPoint, match_project
+
+        proj = Project(profile_lines=[self._line()])
+        pts = [FlowPoint("A", 115.0, 0.0, 88.0), FlowPoint("B", 215.0, 0.0, 77.0)]
+        infos = {"S1": TerrainInfo(dmin_idx=1), "S2": TerrainInfo(dmin_idx=1)}
+
+        rows = match_project(proj, infos, pts, 50.0)
+        self.assertEqual([r.point.name for r in rows], ["A", "B"])
+        self.assertAlmostEqual(rows[0].dist, 5.0)
+        self.assertTrue(rows[0].ok and rows[1].ok)
+        self.assertAlmostEqual(rows[0].current_q, 50.0)
+
+        # 阈值收紧到 3 m：两个都判为未匹配，但仍给出最近点与距离
+        rows2 = match_project(proj, infos, pts, 3.0)
+        self.assertFalse(rows2[0].ok)
+        self.assertEqual(rows2[0].point.name, "A")
+        self.assertAlmostEqual(rows2[0].dist, 5.0)
+
+    def test_apply_only_given_rows(self):
+        """只写调用方给的行（= 用户勾选的行），且只写匹配上的。"""
+        from core.flow_match import FlowPoint, apply_matches, match_project
+
+        proj = Project(profile_lines=[self._line()])
+        pts = [FlowPoint("A", 115.0, 0.0, 88.0), FlowPoint("B", 215.0, 0.0, 77.0)]
+        rows = match_project(proj, {"S1": TerrainInfo(dmin_idx=1),
+                                    "S2": TerrainInfo(dmin_idx=1)}, pts, 50.0)
+
+        changed = apply_matches(rows[:1])            # 只勾了第一行
+        self.assertEqual(changed, 1)
+        self.assertAlmostEqual(proj.profile_lines[0].sections[0].params.design_q, 88.0)
+        self.assertAlmostEqual(proj.profile_lines[0].sections[1].params.design_q, 50.0)
+
+        # 未匹配的行即使传进来也不写
+        unmatched = match_project(proj, {"S1": TerrainInfo(dmin_idx=1),
+                                         "S2": TerrainInfo(dmin_idx=1)}, pts, 3.0)
+        self.assertEqual(apply_matches(unmatched), 0)
+
+
 class TestExporter(unittest.TestCase):
 
     def test_csv_outputs(self):
