@@ -549,6 +549,60 @@ class TestLossCoefficients(unittest.TestCase):
         self.assertEqual(hc.c_expand, 0.3)
 
 
+class TestProfileViewX(unittest.TestCase):
+    """纵剖面图横坐标：横断面按「与纵断面的真实交点」排列。
+
+    口径：横断面取 `profile_dist`（沿纵断面、从起点累计的距离），
+    河底线取 `prof.dist`，两者同一坐标系才能对齐；
+    只要有一个断面缺交点距离（整条线）就退回 `chainage`，绝不混用两套坐标。
+    """
+
+    @staticmethod
+    def _prof() -> ProfileData:
+        return ProfileData(x=[0.0, 100.0, 200.0], y=[0.0, 0.0, 0.0],
+                           dist=[0.0, 100.0, 200.0], z=[10.0, 9.0, 8.0],
+                           chainage=[200.0, 100.0, 0.0], origin="lowest")
+
+    @staticmethod
+    def _sec(name: str):
+        return Section(name=name, x=[0.0, 1.0], y=[0.0, 0.0],
+                       s=[0.0, 1.0], z=[5.0, 5.0])
+
+    def test_uses_intersection_positions(self):
+        from core.chainage import profile_view_x
+
+        line = ProfileLine(name="L", sections=[self._sec("S1"), self._sec("S2")],
+                           chainage=[0.0, 67.0], profile=self._prof(),
+                           profile_dist=[150.0, 30.0])
+        bed_x, sec_x, use_x = profile_view_x(line)
+        self.assertTrue(use_x)
+        self.assertEqual(bed_x, [0.0, 100.0, 200.0])   # 河底线用 prof.dist
+        self.assertEqual(sec_x, [150.0, 30.0])         # 断面用交点距离
+
+    def test_falls_back_without_profile(self):
+        from core.chainage import profile_view_x
+
+        line = ProfileLine(name="L", sections=[self._sec("S1"), self._sec("S2")],
+                           chainage=[0.0, 67.0])
+        bed_x, sec_x, use_x = profile_view_x(line)
+        self.assertFalse(use_x)
+        self.assertEqual(bed_x, [])
+        self.assertEqual(sec_x, [0.0, 67.0])
+
+    def test_falls_back_when_intersection_missing(self):
+        """profile_dist 为空 / 含 NaN → 整条线退回桩号，不能一半新一半旧。"""
+        from core.chainage import profile_view_x
+
+        for pd in ([], [150.0, float("nan")]):
+            line = ProfileLine(
+                name="L", sections=[self._sec("S1"), self._sec("S2")],
+                chainage=[0.0, 67.0], profile=self._prof(), profile_dist=pd)
+            bed_x, sec_x, use_x = profile_view_x(line)
+            self.assertFalse(use_x, pd)
+            self.assertEqual(bed_x, [200.0, 100.0, 0.0])   # prof.chainage
+            self.assertEqual(sec_x, [0.0, 67.0])           # line.chainage
+
+
 class TestExporter(unittest.TestCase):
 
     def test_csv_outputs(self):

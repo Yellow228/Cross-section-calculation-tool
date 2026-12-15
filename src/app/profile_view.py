@@ -12,6 +12,7 @@ import numpy as np
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from core.model import Project, SectionResult, TerrainInfo
+from core.chainage import profile_view_x
 
 from .canvas_base import (COLOR_BED, COLOR_DESIGN, COLOR_DISASTER, COLOR_HYDRO1D,
                           COLOR_PLUS, PlotPanel)
@@ -65,10 +66,12 @@ class ProfileView(QWidget):
         ax.clear()
         ax.set_axis_on()
 
-        # 河底线（来自「纵断面」块）
+        # 河底线（来自「纵断面」块）。横坐标与横断面同一口径：
+        # 有交点时用纵断面原始起点距 prof.dist，否则退回重定基桩号。
         prof = line.profile
-        if prof is not None and prof.chainage:
-            ch = np.asarray(prof.chainage, dtype=float)
+        bed_x, sec_x, use_x = profile_view_x(line)
+        if bed_x:
+            ch = np.asarray(bed_x, dtype=float)
             z = np.asarray(prof.z, dtype=float)
             order = np.argsort(ch)
             ax.plot(ch[order], z[order], color=COLOR_BED, lw=1.8, zorder=3,
@@ -81,7 +84,7 @@ class ProfileView(QWidget):
         hydro_chs, hydro_ws = [], []
         hydro_res_list = getattr(self, "hydro_results", {}).get(line.name, [])
 
-        for i, (sec, c) in enumerate(zip(line.sections, line.chainage or [])):
+        for i, (sec, c) in enumerate(zip(line.sections, sec_x)):
             res = self.results.get(sec.name)
             info = self.infos.get(sec.name)
             if res is None or info is None or c != c:
@@ -131,13 +134,15 @@ class ProfileView(QWidget):
             ax.plot(hydro_chs_sorted, hydro_ws_sorted, color=COLOR_HYDRO1D, lw=2.0,
                     ls="--", marker="v", ms=6, zorder=5, label="推算水面线 (RASlite)")
 
-        ax.set_xlabel("里程 / 桩号 (m)")
+        ax.set_xlabel("沿纵断面里程 (m)" if use_x else "里程 / 桩号 (m)")
         ax.set_ylabel("高程 (m)")
 
         origin_txt = {"start": "首点", "end": "末点", "lowest": "最低点"}.get(
             (prof.origin if prof else "lowest"), "")
+        basis = ("横坐标＝横断面与纵断面交点" if use_x
+                 else f"桩号原点＝{origin_txt}")
         title = (f"纵剖面　{line.name}　（第 {idx + 1}/{len(self.project.profile_lines)} 条，"
-                 f"桩号原点＝{origin_txt}，{len(line.sections)} 个横断面）")
+                 f"{basis}，{len(line.sections)} 个横断面）")
         if chs:
             title += f"\n横断面里程 {min(chs):.0f} ~ {max(chs):.0f} m"
         ax.set_title(title)

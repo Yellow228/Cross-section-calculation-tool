@@ -106,6 +106,45 @@ def compute_chainage(sections: list[Section], infos: list[TerrainInfo],
     return [abs(c - base) for c in cum]
 
 
+def _finite(v) -> bool:
+    """能否当有限数字用（None / NaN / inf / 非数字 一律 False）。"""
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def profile_view_x(line) -> tuple[list[float], list[float], bool]:
+    """纵剖面图两个数据源的横坐标：(河底线 x, 各横断面 x, 是否交点口径)。
+
+    口径
+    ----
+    横断面按**它与纵断面的真实交点**摆放：`line.profile_dist`（沿纵断面折线、
+    从纵断面起点累计的距离，起点 = 0）；河底线同时改用 `prof.dist`，两者
+    才在同一坐标系里。交点只由平面几何决定，不受深泓点、糙率、桩号原点影响。
+
+    退化
+    ----
+    没有纵断面数据、没有 `prof.dist`、或有断面缺交点距离（`profile_dist` 为空 /
+    NaN —— 例如旧工程、按块顺序分组的回退结果），**整条线统一退回旧口径**
+    （河底线 `prof.chainage`、断面 `line.chainage`）。
+    不能一半新一半旧：混用两套坐标会让断面点飘到河底线之外。
+    """
+    prof = line.profile
+    n = len(line.sections)
+    pd = list(line.profile_dist or [])
+
+    if (prof is not None and prof.dist
+            and len(prof.dist) == len(prof.z)
+            and len(pd) >= n
+            and all(_finite(v) for v in pd[:n])):
+        return list(prof.dist), [float(v) for v in pd[:n]], True
+
+    bed = list(prof.chainage) if (prof is not None and prof.chainage) else []
+    sec = list(line.chainage[:n]) if line.chainage else []
+    return bed, sec, False
+
+
 def auto_order(sections: list[Section],
                infos: list[TerrainInfo]) -> list[int]:
     """按平面位置自动排序：从当前首断面出发的最近邻链式遍历。

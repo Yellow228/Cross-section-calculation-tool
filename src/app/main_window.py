@@ -1138,15 +1138,41 @@ class MainWindow(QMainWindow):
     def _on_section_edit_notice(self, msg: str):
         self.lbl_status.setText(msg)
 
+    def _recompute_profile_dist(self, ln):
+        """重求该线各横断面与纵断面的**交点距离**（`profile_dist`）。
+
+        纵剖面图用横断面与纵断面的交点作横坐标（见 `chainage.profile_view_x`）。
+        交点只由平面几何决定，但编辑断面的起点距会连带重算 x/y
+        （`core.edit.recompute_xy`）——断面线一挪，交点位置也会变，
+        所以必须跟着重求，否则图上的断面会停在旧位置。
+
+        与载入时同一套算法（`spatial.assign_by_intersection`），只是只算这一条线。
+        求不到交点的断面记 NaN：纵剖面图见到 NaN 会整条线退回桩号坐标系，
+        不会出现"一半新一半旧"。
+        """
+        if ln.profile is None:
+            return
+        from core.spatial import assign_by_intersection
+        try:
+            _groups, details = assign_by_intersection(
+                ln.sections, [ln.profile], self.cfg.intersection_tolerance)
+        except Exception:                       # noqa: BLE001
+            return
+        ln.profile_dist = [(d["dist"] if d["dist"] is not None else float("nan"))
+                           for d in details]
+
     def _recompute_chainage(self):
-        """重算各断面的桩号。
+        """几何改动后重算交点位置与桩号。
 
         ⚠ 桩号取的是深泓点的**平面坐标**，而起点距被改时 `core.edit` 会连带
         重算 x/y——所以几何一改，桩号必须跟着重算，否则列表与导出里的
         桩号会停留在新断面出现之前的值上。
         """
         for ln in self.project.profile_lines:
-            if ln.profile is None or not getattr(ln.profile, "chainage", None):
+            if ln.profile is None:
+                continue
+            self._recompute_profile_dist(ln)
+            if not getattr(ln.profile, "chainage", None):
                 continue
             infos = [self.infos[s.name] for s in ln.sections
                      if s.name in self.infos]
@@ -1631,6 +1657,7 @@ class MainWindow(QMainWindow):
                 self, "部分数值未导入",
                 f"以下单元格无法解析为数字，已跳过并保留原值：\n\n{detail}\n\n"
                 f"其余数值已正常导入。")
+
 
     # ---------------- 导出 ----------------
     def _export(self):
