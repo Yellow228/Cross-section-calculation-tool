@@ -102,6 +102,8 @@ class SettingsDialog(QDialog):
     changed = Signal()
     thresholdsChanged = Signal()
     exportChanged = Signal()
+    #: 仅显示项变化（图例开关）-> 只刷新视图，**不重算**。
+    viewChanged = Signal()
     #: 用户点「坐标列序…」——载入时判不出列序、或想复核时的手动入口。
     xyOrderRequested = Signal()
 
@@ -253,6 +255,21 @@ class SettingsDialog(QDialog):
         grp_out = QGroupBox("导出")
         grp_out.setLayout(form_out)
 
+        # ---- 显示设置 ----
+        # 只影响「断面形态 / 沿河纵剖面」两张图的图例，不参与计算、不影响导出；
+        # 走 viewChanged（只刷新视图，不重算）。
+        self.chk_legend = QCheckBox("显示图例（断面形态 / 沿河纵剖面）")
+        self.chk_legend.setChecked(cfg.show_legend)
+        self.chk_legend.setToolTip(
+            "是否在「断面形态」和「沿河纵剖面」图上显示图例。\n"
+            "只影响这两张图的显示，不影响任何计算结果与导出；\n"
+            "关闭后图例隐藏，图本身不变。")
+        self.chk_legend.toggled.connect(lambda _: self.viewChanged.emit())
+        form_view = QFormLayout()
+        form_view.addRow("", self.chk_legend)
+        grp_view = QGroupBox("显示")
+        grp_view.setLayout(form_view)
+
         self.lbl_hint = QLabel(
             "提示：本窗口为非模态，可拖到一侧，改动会立即反映到右侧三张图。")
         self.lbl_hint.setWordWrap(True)
@@ -267,6 +284,7 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(grp_calc)
         lay.addWidget(grp_raise)
+        lay.addWidget(grp_view)
         lay.addWidget(grp_xy)
         lay.addWidget(grp_out)
         lay.addWidget(self.lbl_hint)
@@ -293,6 +311,7 @@ class SettingsDialog(QDialog):
         cfg.raise_level = self.spin_raise.value()
         cfg.csv_encoding = self.CSV_ENCODINGS[self.cmb_enc.currentIndex()]
         cfg.export_coord_system = self._coord_keys[self.cmb_coord.currentIndex()]
+        cfg.show_legend = self.chk_legend.isChecked()
 
     def sync_from(self, cfg: Config) -> None:
         """把配置的值刷到界面上（打开工程文件后必须做，否则界面与实际不符）。
@@ -302,7 +321,8 @@ class SettingsDialog(QDialog):
         """
         widgets = (self.cmb_mode, self.spin_dh, self.cmb_origin,
                    self.spin_steep, self.spin_turn, self.chk_raise,
-                   self.spin_raise, self.cmb_enc, self.cmb_coord)
+                   self.spin_raise, self.cmb_enc, self.cmb_coord,
+                   self.chk_legend)
         for w in widgets:
             w.blockSignals(True)
         try:
@@ -320,6 +340,7 @@ class SettingsDialog(QDialog):
             self.cmb_coord.setCurrentIndex(
                 self._coord_keys.index(cfg.export_coord_system)
                 if cfg.export_coord_system in self._coord_keys else 0)
+            self.chk_legend.setChecked(bool(getattr(cfg, "show_legend", True)))
         finally:
             for w in widgets:
                 w.blockSignals(False)

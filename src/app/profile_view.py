@@ -64,6 +64,10 @@ class ProfileView(QWidget):
 
         ax = self.plot.ax
         ax.clear()
+        # 部分 matplotlib 版本里 ax.clear() 不会释放旧 legend 对象；
+        # 不显式移除的话「关闭图例」后旧图例还留在画布上。
+        if ax.get_legend() is not None:
+            ax.get_legend().remove()
         ax.set_axis_on()
 
         # 河底线（来自「纵断面」块）。横坐标与横断面同一口径：
@@ -148,7 +152,11 @@ class ProfileView(QWidget):
         ax.set_title(title)
         ax.grid(True, alpha=0.25, ls=":")
 
-        if chs or prof is not None:
+        # 图例：由「计算设置 → 显示 → 显示图例」控制（默认开）；只影响显示。
+        cfg = getattr(self, "cfg", None)
+        show_legend = (True if cfg is None
+                       else bool(getattr(cfg, "show_legend", True)))
+        if show_legend and (chs or prof is not None):
             ax.legend(fontsize=9, loc="best", framealpha=0.9)
 
         self.plot.redraw()

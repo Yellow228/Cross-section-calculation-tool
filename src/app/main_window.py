@@ -159,6 +159,7 @@ class MainWindow(QMainWindow):
         self.dlg_settings.changed.connect(self._on_settings_changed)
         self.dlg_settings.thresholdsChanged.connect(self._on_thresholds_changed)
         self.dlg_settings.exportChanged.connect(self._on_export_settings_changed)
+        self.dlg_settings.viewChanged.connect(self._on_view_settings_changed)
         self.dlg_settings.xyOrderRequested.connect(self._on_xy_order_requested)
         self.dlg_batch.applyRequested.connect(self._apply_batch_from_dialog)
         self.dlg_batch.groupChanged.connect(self._on_batch_group_changed)
@@ -669,6 +670,16 @@ class MainWindow(QMainWindow):
             f"CSV 编码＝{show.get(self.cfg.csv_encoding, self.cfg.csv_encoding)}，"
             f"下次导出即生效（无需重算）。")
         self._set_dirty()
+
+    def _on_view_settings_changed(self):
+        """显示项（图例开关）变化：只同步配置并刷新视图，**不重算**。"""
+        self._sync_cfg()
+        if self.project is not None:
+            self._refresh_current_views()
+        self._set_dirty()
+        self.lbl_status.setText(
+            f"图例已{'开启' if self.cfg.show_legend else '关闭'}"
+            f"（仅影响断面形态 / 沿河纵剖面图的显示，未重算）。")
 
     def _on_thresholds_changed(self):
         """仅阈值变化时的提示：突出受影响的断面数。"""

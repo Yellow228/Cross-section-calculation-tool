@@ -862,6 +862,24 @@ class TestBridgeProjection(unittest.TestCase):
         self.assertEqual(old.profile_lines[0].bridge_links, {})
 
 
+class TestShowLegendSetting(unittest.TestCase):
+    """图例开关：Config 默认开、随工程保存/还原；旧工程缺键按默认开。"""
+
+    def test_default_and_roundtrip(self):
+        cfg = Config()
+        self.assertTrue(cfg.show_legend)
+        cfg.show_legend = False
+        proj = Project(profile_lines=[ProfileLine(name="L", sections=[])])
+        data = project_io.project_to_dict(proj, cfg)
+        self.assertFalse(data["config"]["show_legend"])
+        _p, cfg2, _m = project_io.dict_to_project(data)
+        self.assertFalse(cfg2.show_legend)
+        # 旧工程没有该键 -> 走默认（开）
+        data["config"].pop("show_legend", None)
+        _p, cfg3, _m = project_io.dict_to_project(data)
+        self.assertTrue(cfg3.show_legend)
+
+
 class TestExporter(unittest.TestCase):
 
     def test_csv_outputs(self):

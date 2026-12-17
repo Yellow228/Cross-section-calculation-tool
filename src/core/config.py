@@ -64,6 +64,11 @@ class Config:
     raise_level: float = 1.0
     raise_enabled: bool = True
 
+    # ---------------- 显示 ----------------
+    # 是否在「断面形态」与「沿河纵剖面」图上显示图例。
+    # **只影响这两张图的显示**，不参与任何计算、不影响导出；默认开。
+    show_legend: bool = True
+
     # ---------------- 输出 ----------------
     output_disaster_level: bool = True  # 原 czswpd：是否输出成灾水位行
     export_pictures: bool = True        # 原 sfsctp：是否批量出图

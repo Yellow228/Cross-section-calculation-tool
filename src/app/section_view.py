@@ -301,6 +301,10 @@ class SectionView(QWidget):
         H = self._current_level()
         ax = self.plot.ax
         ax.clear()
+        # 部分 matplotlib 版本里 ax.clear() 不会释放旧 legend 对象；
+        # 不显式移除的话「关闭图例」后旧图例还留在画布上。
+        if ax.get_legend() is not None:
+            ax.get_legend().remove()
         ax.set_axis_on()
 
         s = np.asarray(sec.s, dtype=float)
@@ -376,6 +380,12 @@ class SectionView(QWidget):
             title += "　（含手动设定）"
         ax.set_title(title)
         ax.grid(True, alpha=0.25, ls=":")
+        # 图例：由「计算设置 → 显示 → 显示图例」控制（默认开）；只影响显示。
+        cfg = getattr(self, "cfg", None)
+        show_legend = (True if cfg is None
+                       else bool(getattr(cfg, "show_legend", True)))
+        if show_legend:
+            ax.legend(fontsize=9, loc="best", framealpha=0.9)
         self.lbl_level.setText(f"预览水位: {H:.2f} m")
         self.plot.redraw()
 
