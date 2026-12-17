@@ -19,13 +19,15 @@ D9：MATLAB 的切片会让**每个非末尾块丢掉最后一个测点**。
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from .config import Config
-from .model import (ProfileData, ProfileLine, Project, Section, SectionParams)
+from .model import (ProfileData, ProfileLine, Project, Section, SectionParams,
+                    argmin_index)
 
 
 @dataclass
@@ -52,6 +54,9 @@ class ParsedBlocks:
     """
     sections: list[Section] = field(default_factory=list)
     profiles: list[ProfileData] = field(default_factory=list)
+    #: 桥断面（名字含 Config.bridge_block_marker 的非编号块），与横断面同结构，
+    #: 只用于断面图投影，不参与 H~Q 计算。
+    bridges: list[Section] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     seq: list[tuple[str, int]] = field(default_factory=list)
     # X/Y 列序判定结果（见 detect_xy_order）。None = 未做判定。
@@ -108,6 +113,12 @@ def classify(name: str, cfg: Config) -> str:
     except re.error:
         pass
     return "skip"
+
+
+def is_bridge_block(name: str, cfg: Config) -> bool:
+    """非编号块是不是**桥断面**（名字含 `cfg.bridge_block_marker`，默认「桥」）。"""
+    marker = (getattr(cfg, "bridge_block_marker", "") or "").strip()
+    return bool(marker) and marker in (name or "")
 
 
 def split_blocks(raw: list[list], cfg: Config) -> list[Block]:
@@ -191,6 +202,14 @@ def blocks_to_sections(blocks: list[Block], cfg: Config) -> ParsedBlocks:
             continue
 
         if b.kind == "skip":
+            # 桥断面：与横断面同样是一条折线，保留下来做投影显示（不参与计算）
+            if is_bridge_block(b.name, cfg):
+                if len(zs) >= 2:
+                    out.bridges.append(Section(name=b.name, x=xs, y=ys, s=ss, z=zs,
+                                               params=SectionParams(name=b.name)))
+                else:
+                    out.skipped.append(f"{b.name}(测点不足)")
+                continue
             if cfg.exclude_non_numbered:
                 out.skipped.append(b.name)
                 continue
@@ -703,13 +722,58 @@ def _build_lines(loaded: list[tuple[str, ParsedBlocks]], cfg: Config,
             meta.append((stem, k + 1))
 
     if cfg.group_rule == "spatial" and profiles:
-        return _group_spatial(all_sections, profiles, meta, cfg, warnings)
+        lines = _group_spatial(all_sections, profiles, meta, cfg, warnings)
+    else:
+        if cfg.group_rule == "spatial" and not profiles:
+            warnings.append("未找到任何「纵断面」块，空间分组不可用，"
+                            "已回退为按块出现顺序分组")
+        lines = _group_by_order(loaded, profiles, meta, cfg, warnings)
 
-    if cfg.group_rule == "spatial" and not profiles:
-        warnings.append("未找到任何「纵断面」块，空间分组不可用，"
-                        "已回退为按块出现顺序分组")
+    _attach_bridges(lines, loaded)
+    return lines
 
-    return _group_by_order(loaded, profiles, meta, cfg, warnings)
+
+def _attach_bridges(lines: list[ProfileLine],
+                    loaded: list[tuple[str, "ParsedBlocks"]]) -> None:
+    """把各文件保留的桥断面归到**最近的纵断面线**（当前分组）。
+
+    判定用桥断面弧长中点 → 该线各横断面深泓点（高程最低测点）的最小距离。
+    单线工程自然全归唯一那条线；多线时就近归属。
+    同一条线内重名桥（不同文件里都叫「桥1」）补 `@文件名` 后缀避免选择框
+    和 `bridge_links` 的键互相覆盖。
+    """
+    from .bridge_match import bridge_midpoint
+
+    pending = [(stem, b) for stem, parsed in loaded for b in parsed.bridges]
+    if not pending or not lines:
+        return
+
+    for stem, bridge in pending:
+        mx, my = bridge_midpoint(bridge)
+        if mx != mx or my != my:
+            continue
+        best_line: Optional[ProfileLine] = None
+        best_d = float("inf")
+        for ln in lines:
+            for sec in ln.sections:
+                idx = argmin_index(sec.z)
+                if idx < 0 or idx >= min(len(sec.x), len(sec.y)):
+                    continue
+                d = math.hypot(mx - sec.x[idx], my - sec.y[idx])
+                if d < best_d:
+                    best_d, best_line = d, ln
+        if best_line is None:
+            continue
+
+        used = {b.name for b in best_line.bridges}
+        if bridge.name in used:
+            base = f"{bridge.name}@{stem}"
+            name, k = base, 2
+            while name in used:
+                name = f"{base}-{k}"
+                k += 1
+            bridge.name = name
+        best_line.bridges.append(bridge)
 
 
 def _chainage_of(prof: ProfileData, cfg: Config) -> list[float]:

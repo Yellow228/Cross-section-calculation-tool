@@ -29,6 +29,7 @@ COLOR_TURN = "#534AB7"       # 转折点
 COLOR_ZONE = "#B5D4F4"       # 分区底色带
 COLOR_WARN = "#E24B4A"       # 异常段
 COLOR_PICK = "#378ADD"       # 拾取 / 编辑时的高亮
+COLOR_BRIDGE = "#C2185B"     # 桥断面（投影）：玫红虚线，不填充
 
 
 class MplCanvas(FigureCanvasQTAgg):

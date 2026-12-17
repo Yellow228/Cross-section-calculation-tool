@@ -735,6 +735,133 @@ class TestFlowMatch(unittest.TestCase):
         self.assertTrue(all(r.ok for r in rows))
 
 
+class TestBridgeProjection(unittest.TestCase):
+    """桥断面投影：保留桥块、中点→深泓点距离、投影到目标断面、解析与持久化。"""
+
+    @staticmethod
+    def _target():
+        """横断面：沿 y 方向的直线 x=100，深泓点在 (100, 10)。"""
+        return Section(name="S1", x=[100.0, 100.0, 100.0], y=[0.0, 10.0, 20.0],
+                       s=[0.0, 10.0, 20.0], z=[10.0, 5.0, 9.0],
+                       params=SectionParams(name="S1", design_q=50.0))
+
+    @staticmethod
+    def _bridge(name="桥1", x=105.0, y=(2.0, 10.0, 18.0)):
+        return Section(name=name, x=[x] * len(y), y=list(y),
+                       s=[max(v, 0.0) for v in y], z=[11.0, 6.0, 10.0],
+                       params=SectionParams(name=name))
+
+    def test_midpoint_is_arc_length_middle(self):
+        from core.bridge_match import bridge_midpoint
+        # 不等间距点：弧长一半落在 y=10 与 y=20 的中点附近
+        b = Section(name="b", x=[0.0, 0.0, 0.0], y=[0.0, 10.0, 30.0],
+                    s=[0.0, 10.0, 30.0], z=[1.0, 2.0, 3.0])
+        mx, my = bridge_midpoint(b)
+        self.assertAlmostEqual(mx, 0.0)
+        self.assertAlmostEqual(my, 15.0)          # 总长 30 的一半 = 15
+
+    def test_distance_midpoint_to_thalweg(self):
+        from core.bridge_match import bridge_to_section_distance
+        d = bridge_to_section_distance(self._bridge(), self._target(),
+                                       TerrainInfo(dmin_idx=1))
+        self.assertAlmostEqual(d, 5.0)            # (105,10) → (100,10)
+
+    def test_projection_maps_to_target_s_and_keeps_z(self):
+        from core.bridge_match import project_bridge
+        s_t, z = project_bridge(self._bridge(), self._target())
+        self.assertEqual(len(s_t), 3)
+        for got, want in zip(s_t, [2.0, 10.0, 18.0]):
+            self.assertAlmostEqual(got, want, places=6)
+        self.assertEqual(z, [11.0, 6.0, 10.0])    # 高程用桥自己的
+
+    def test_projection_extends_beyond_ends(self):
+        """超出断面两端的点沿端段方向延长，不堆在端点。"""
+        from core.bridge_match import project_bridge
+        b = self._bridge(x=105.0, y=(-5.0, 10.0, 25.0))
+        s_t, z = project_bridge(b, self._target())
+        self.assertAlmostEqual(s_t[0], -5.0, places=6)
+        self.assertAlmostEqual(s_t[2], 25.0, places=6)
+
+    def test_resolve_default_auto_manual(self):
+        from core.bridge_match import resolve_projections
+        sec = self._target()
+        near, far = self._bridge("近桥", x=105.0), self._bridge("远桥", x=200.0)
+        line = ProfileLine(name="L", sections=[sec], bridges=[near, far])
+        infos = {"S1": TerrainInfo(dmin_idx=1)}
+        cfg = Config()                             # bridge_max_dist = 20
+        self.assertEqual(cfg.bridge_max_dist, 20.0)
+
+        # 默认不投影
+        self.assertEqual(resolve_projections(line, sec, infos, cfg), [])
+        # auto：取 ≤20 m 的最近桥
+        line.bridge_links = {"S1": "auto"}
+        got = resolve_projections(line, sec, infos, cfg)
+        self.assertEqual([g[0] for g in got], ["近桥"])
+        # auto 阈值收紧到 1 m：无匹配
+        cfg.bridge_max_dist = 1.0
+        self.assertEqual(resolve_projections(line, sec, infos, cfg), [])
+        # 手动指定远桥允许超限
+        cfg.bridge_max_dist = 20.0
+        line.bridge_links = {"S1": "远桥"}
+        got = resolve_projections(line, sec, infos, cfg)
+        self.assertEqual([g[0] for g in got], ["远桥"])
+        # 指定的桥不存在 → 不画，且 missing_links 能报出来
+        line.bridge_links = {"S1": "不存在"}
+        self.assertEqual(resolve_projections(line, sec, infos, cfg), [])
+        from core.bridge_match import missing_links
+        self.assertEqual(missing_links(line), [("S1", "不存在")])
+
+    def test_reader_keeps_bridge_blocks(self):
+        from core.reader import Block, blocks_to_sections
+        cfg = Config()
+        rows = [[101.0, 1.0, 0.0, 10.0], [101.0, 5.0, 4.0, 8.0]]
+        blocks = [
+            Block(name="桥1", rows=rows, kind="skip",
+                  header=["X坐标", "Y坐标", "起点距", "高程"]),
+            Block(name="说明", rows=rows, kind="skip",
+                  header=["X坐标", "Y坐标", "起点距", "高程"]),
+        ]
+        parsed = blocks_to_sections(blocks, cfg)
+        self.assertEqual([b.name for b in parsed.bridges], ["桥1"])
+        self.assertEqual(len(parsed.bridges[0].z), 2)
+        # 非桥的非编号块仍然只记名字丢弃
+        self.assertEqual(parsed.skipped, ["说明"])
+
+    def test_attach_bridges_assigns_nearest_line(self):
+        from core.reader import ParsedBlocks, _attach_bridges
+        l1 = ProfileLine(name="L1", sections=[self._target()])
+        l2 = ProfileLine(name="L2", sections=[
+            Section(name="S9", x=[1000.0, 1000.0], y=[10.0, 20.0],
+                    s=[0.0, 10.0], z=[5.0, 6.0])])
+        parsed = ParsedBlocks(bridges=[self._bridge("桥1", x=105.0)])
+        _attach_bridges([l1, l2], [("f", parsed)])
+        self.assertEqual([b.name for b in l1.bridges], ["桥1"])
+        self.assertEqual(l2.bridges, [])
+
+    def test_project_io_roundtrip_bridges(self):
+        line = ProfileLine(name="L", sections=[self._target()],
+                           bridges=[self._bridge("桥1")],
+                           bridge_links={"S1": "桥1"})
+        proj = Project(profile_lines=[line])
+        cfg = Config()
+        data = project_io.project_to_dict(proj, cfg)
+        back, cfg2, _meta = project_io.dict_to_project(data)
+        ln = back.profile_lines[0]
+        self.assertEqual([b.name for b in ln.bridges], ["桥1"])
+        self.assertEqual(ln.bridges[0].z, [11.0, 6.0, 10.0])
+        self.assertEqual(ln.bridge_links, {"S1": "桥1"})
+        # 旧工程（无这两个键）读出空
+        data2 = project_io.project_to_dict(
+            Project(profile_lines=[ProfileLine(name="L",
+                                               sections=[self._target()])]), cfg)
+        for ld in data2["profile_lines"]:
+            ld.pop("bridges", None)
+            ld.pop("bridge_links", None)
+        old, _c, _m = project_io.dict_to_project(data2)
+        self.assertEqual(old.profile_lines[0].bridges, [])
+        self.assertEqual(old.profile_lines[0].bridge_links, {})
+
+
 class TestExporter(unittest.TestCase):
 
     def test_csv_outputs(self):
@@ -1090,9 +1217,13 @@ class TestBlockSplit(unittest.TestCase):
         self.assertEqual([len(b.rows) for b in blocks], [1, 2])
 
     def test_non_numbered_excluded(self):
-        """Q11：「桥」这类非编号块排除；「纵断面」转作剖面数据"""
+        """非编号块：「桥」保留为桥断面（投影用）；其余非编号块照旧排除；「纵断面」转剖面。"""
         raw = make_raw_two_blocks() + [
             ["断面编号", "桥"],
+            ["X坐标", "Y坐标", "起点距", "高程"],
+            ["1", "2", "0", "5"],
+            ["1", "2", "1", "4"],
+            ["断面编号", "说明"],
             ["X坐标", "Y坐标", "起点距", "高程"],
             ["1", "2", "0", "5"],
             ["1", "2", "1", "4"],
@@ -1107,7 +1238,9 @@ class TestBlockSplit(unittest.TestCase):
         parsed = blocks_to_sections(blocks, cfg)
 
         self.assertEqual([s.name for s in parsed.sections], ["secB-1", "secB-2"])
-        self.assertEqual(parsed.skipped, ["桥"])
+        self.assertEqual(parsed.skipped, ["说明"])
+        self.assertEqual([b.name for b in parsed.bridges], ["桥"])
+        self.assertEqual(parsed.bridges[0].z, [5.0, 4.0])
         self.assertEqual(len(parsed.profiles), 1)
         self.assertEqual(parsed.profiles[0].dist, [0.0, 50.0, 90.0])
         self.assertEqual(parsed.profiles[0].z, [100.0, 95.0, 90.0])

@@ -20,11 +20,13 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton,
                                QSlider, QVBoxLayout, QWidget)
 
 from core.geom import section_geom, wetted_polygons
+from core.bridge_match import BRIDGE_DASHES
 from core.model import Section, SectionResult, TerrainInfo
 
-from .canvas_base import (COLOR_BED, COLOR_DESIGN, COLOR_DISASTER, COLOR_PEAK,
-                          COLOR_PICK, COLOR_PLUS, COLOR_THALWEG, COLOR_TURN,
-                          COLOR_WARN, COLOR_WATER, COLOR_HYDRO1D, PlotPanel, place_hover_note)
+from .canvas_base import (COLOR_BED, COLOR_BRIDGE, COLOR_DESIGN, COLOR_DISASTER,
+                          COLOR_PEAK, COLOR_PICK, COLOR_PLUS, COLOR_THALWEG,
+                          COLOR_TURN, COLOR_WARN, COLOR_WATER, COLOR_HYDRO1D,
+                          PlotPanel, place_hover_note)
 
 #: 拾取目标 -> 中文名。键同时用作信号参数，务必与主窗口/面板保持一致。
 PICK_LABELS = {
@@ -57,6 +59,9 @@ class SectionView(QWidget):
         self.res: SectionResult | None = None
         self.info: TerrainInfo | None = None
         self.cfg = None   # 主窗口在创建/载入工程后注入（见 main_window）
+        # 要叠加的桥断面投影：[(桥断面名, s_proj, z), ...]，由主窗口按
+        # bridge_links 解析后传入（见 core.bridge_match.resolve_projections）
+        self._bridge_projs: list[tuple[str, list[float], list[float]]] = []
 
         self._pick_mode: str | None = None
         self._hover_idx: int | None = None
@@ -113,10 +118,12 @@ class SectionView(QWidget):
     # ---------------- 外部接口 ----------------
     def set_data(self, sec: Section | None, res: SectionResult | None,
                  info: TerrainInfo | None, chainage: float | None = None,
-                 hydro1d_level: float | None = None):
+                 hydro1d_level: float | None = None,
+                 bridge_projs: list[tuple[str, list[float], list[float]]] | None = None):
         self.sec, self.res, self.info = sec, res, info
         self._chainage = chainage
         self._hydro1d_level = hydro1d_level
+        self._bridge_projs = list(bridge_projs or [])
         if sec is None or info is None:
             self.plot.draw_placeholder()
             return
@@ -301,6 +308,14 @@ class SectionView(QWidget):
 
         # 地面线
         ax.plot(s, z, color=COLOR_BED, lw=1.8, zorder=4, label="断面地面线")
+
+        # 桥断面（投影）：与地面线同为折线；**虚线、无填充**、图例名「桥名（投影）」。
+        # 同一断面挂多座桥时轮换虚线型区分。默认不投影（_bridge_projs 为空）。
+        for k, (bname, bs, bz) in enumerate(self._bridge_projs or []):
+            if len(bs) >= 2 and len(bs) == len(bz):
+                ax.plot(bs, bz, color=COLOR_BRIDGE, lw=2.0,
+                        ls=BRIDGE_DASHES[k % len(BRIDGE_DASHES)],
+                        zorder=4.5, label=f"{bname}（投影）")
 
         # 水面填充：用真正的插值交点围出过水区域。
         # 曾用 fill_between(s, minimum(z,H), H, where=z<=H)——minimum 会把岸上地形

@@ -94,8 +94,13 @@ class Config:
     profile_block_name: str = "纵断面"
     # 合法横断面名的正则：默认「前缀-序号」，如 secB-1 / secC-1
     cross_section_pattern: str = r"^[^\-_]+[-_]\d+$"
-    # True 时，既不是纵剖面块、又不符合上面正则的块（如「桥」）直接跳过并告警
+    # True 时，既不是纵剖面块、又不符合上面正则的块直接跳过并告警
     exclude_non_numbered: bool = True
+    # 名字含此关键字的非编号块 = 桥断面：**不丢弃**，保留到所属组的 bridges，
+    # 供断面图投影显示（见 core/bridge_match.py）。其余非编号块照旧跳过。
+    bridge_block_marker: str = "桥"
+    # 自动匹配时「桥断面中点 → 横断面深泓点」平面距离的上限 (m)
+    bridge_max_dist: float = 20.0
 
     # ---------------- 里程（Q10：起始桩号端点可选）----------------
     # "start"  = 以数据首点为桩号 0

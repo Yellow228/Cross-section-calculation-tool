@@ -322,6 +322,16 @@ class ProfileLine:
     # 靠 `from __future__ import annotations` 延迟求值，此处引用无碍。
     hydro_config: Optional[HydroConfig] = None
 
+    # ---------------- 桥断面（从 xlsx 的「桥」块保留下来）----------------
+    # 原先这些非编号块被 classify() 判成 skip 直接丢弃；现在按组归到本线，
+    # 只在断面图上做投影显示，不参与 H~Q 计算、不进 all_sections()。
+    # 几何结构与横断面相同：x/y 平面坐标、s 起点距、z 高程。
+    bridges: list[Section] = field(default_factory=list)
+    # 逐断面的投影选择：{断面名: "auto" | 桥断面名}。
+    # **没有键 = 不投影（默认）**；值为 "auto" = 取 ≤ cfg.bridge_max_dist
+    # 的最近桥；值为桥名 = 手动指定（允许超出最大距离）。
+    bridge_links: dict = field(default_factory=dict)
+
 
 @dataclass
 class HydroConfig:

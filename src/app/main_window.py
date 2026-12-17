@@ -36,6 +36,7 @@ from .rating_view import RatingView
 from .section_editor import SectionEditorDialog
 from .section_view import PICK_LABELS, SectionView
 from .loss_dialog import LossDialog
+from .bridge_dialog import BridgeDialog
 
 # 载入数据后自动填补空参数用的默认值（原「参数集 xlsx」不提供，见 Q12）。
 # 只是让三张图不至于空着的兜底值，用户需按实际取值修改。
@@ -150,6 +151,11 @@ class MainWindow(QMainWindow):
         self.dlg_loss.applied.connect(self._on_loss_applied)
         self.dlg_loss.groupChanged.connect(self._on_manual_group_changed)
 
+        # 桥断面投影面板：只影响断面图显示（不改计算结果）
+        self.dlg_bridge = BridgeDialog(self)
+        self.dlg_bridge.applied.connect(self._on_bridge_applied)
+        self.dlg_bridge.groupChanged.connect(self._on_manual_group_changed)
+
         self.dlg_settings.changed.connect(self._on_settings_changed)
         self.dlg_settings.thresholdsChanged.connect(self._on_thresholds_changed)
         self.dlg_settings.exportChanged.connect(self._on_export_settings_changed)
@@ -232,6 +238,11 @@ class MainWindow(QMainWindow):
             "手动指定成灾水位。只能在断面形态图上拾取实测测点；"
             "跟随左侧当前选中的断面。")
         act_disaster.triggered.connect(self._open_disaster_dialog)
+        act_bridge = mb.addAction("桥断面投影")
+        act_bridge.setToolTip(
+            "把当前分组保留的桥断面投影叠加到断面图上：按桥断面中点→断面深泓点"
+            "就近匹配（自动默认 ≤20 m），也可逐断面手动选择；默认不投影。")
+        act_bridge.triggered.connect(self._open_bridge_dialog)
 
         m_help = mb.addMenu("帮助")
         act_about = m_help.addAction("关于…")
@@ -1006,6 +1017,34 @@ class MainWindow(QMainWindow):
                                   max(self.lst_lines.currentRow(), 0))
         self.dlg_loss.popup()
 
+    def _open_bridge_dialog(self):
+        """打开桥断面投影面板（非模态，只影响断面图显示）。"""
+        if self.project is None:
+            QMessageBox.information(self, "提示", "请先载入数据。")
+            return
+        if not self.project.profile_lines:
+            QMessageBox.information(self, "提示", "工程里没有纵断面线。")
+            return
+        self.dlg_bridge.set_context(self.project, self.infos, self.cfg,
+                                    max(self.lst_lines.currentRow(), 0))
+        self.dlg_bridge.popup()
+
+    def _on_bridge_applied(self, line_idx: int, links: dict, max_dist: float):
+        """写回该线的 bridge_links 与全局最大距离；只刷新显示，不重算 H~Q。"""
+        if self.project is None:
+            return
+        if not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        line = self.project.profile_lines[line_idx]
+        line.bridge_links = dict(links or {})
+        self.cfg.bridge_max_dist = float(max_dist)
+        self._set_dirty()
+        self._refresh_current_views()
+        n = len(line.bridge_links)
+        self.lbl_status.setText(
+            f"「{line.name}」桥断面投影已更新：{n} 个断面已设置投影"
+            f"（最大自动匹配距离 {max_dist:g} m）。")
+
     def _on_loss_applied(self, line_idx: int, cfg):
         """写回该线的 loss_overrides。
 
@@ -1232,6 +1271,7 @@ class MainWindow(QMainWindow):
         # 局部损失系数面板：同一套"只推上下文、不自己维护选中"的做法。
         # 同一组重复推送时面板内部会跳过重建，不会抹掉用户正在编辑的格子。
         self.dlg_loss.set_context(self.project, self.infos, idx)
+        self.dlg_bridge.set_context(self.project, self.infos, self.cfg, idx)
 
     def _current_section(self):
         ln = self._current_line()
@@ -1481,9 +1521,14 @@ class MainWindow(QMainWindow):
             hy_lvl = (hydro_list[row].ws
                       if row < len(hydro_list) and hydro_list[row] is not None
                       else None)
+            # 桥断面投影：按该断面 bridge_links 解析（默认不投影；"auto" 取
+            # ≤bridge_max_dist 的最近桥；手动指定可超限）。
+            from core.bridge_match import resolve_projections
+            bridge_projs = resolve_projections(ln, sec, self.infos, self.cfg)
             self.view_section.set_data(sec, self.results[sec.name],
                                        self.infos[sec.name], ch,
-                                       hydro1d_level=hy_lvl)
+                                       hydro1d_level=hy_lvl,
+                                       bridge_projs=bridge_projs)
             self.view_rating.set_data(ordered, sec.name)
         else:
             self.view_rating.set_data(ordered, None)

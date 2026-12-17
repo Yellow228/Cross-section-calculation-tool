@@ -141,6 +141,28 @@ def _loss_overrides_to_dict(raw) -> dict:
     return out
 
 
+def _bridge_links_to_dict(raw) -> dict:
+    """{断面名: "auto" | 桥名} -> JSON 对象；非法项丢弃。"""
+    out = {}
+    for sec_name, link in (raw or {}).items():
+        if (isinstance(sec_name, str) and sec_name.strip()
+                and isinstance(link, str) and link.strip()):
+            out[sec_name] = link.strip()
+    return out
+
+
+def _bridge_links_from_dict(raw) -> dict:
+    """JSON 对象 -> {断面名: "auto" | 桥名}。"""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for sec_name, link in raw.items():
+        if (isinstance(sec_name, str) and sec_name.strip()
+                and isinstance(link, str) and link.strip()):
+            out[sec_name] = link.strip()
+    return out
+
+
 def _loss_overrides_from_dict(raw) -> dict:
     """JSON 对象 -> {(断面名): (收缩, 扩张)}。
 
@@ -272,6 +294,9 @@ def project_to_dict(project: Project, cfg: Config,
             "profile_dist": _flist(ln.profile_dist),
             "profile": _profile_to_dict(ln.profile),
             "sections": [_section_to_dict(s) for s in ln.sections],
+            # 桥断面（投影用）与逐断面投影选择：旧程序会忽略未知键，不 bump 版本
+            "bridges": [_section_to_dict(b) for b in (ln.bridges or [])],
+            "bridge_links": _bridge_links_to_dict(ln.bridge_links),
         }
         if ln.hydro_config is not None:
             hc = ln.hydro_config
@@ -327,6 +352,8 @@ def dict_to_project(data: dict) -> tuple[Project, Config, dict]:
             order_source=ld.get("order_source", "file"),
             profile=_profile_from_dict(ld.get("profile")),
             profile_dist=_flist_back(ld.get("profile_dist")),
+            bridges=[_section_from_dict(b) for b in (ld.get("bridges") or [])],
+            bridge_links=_bridge_links_from_dict(ld.get("bridge_links")),
         )
 
         hc = ld.get("hydro1d")
