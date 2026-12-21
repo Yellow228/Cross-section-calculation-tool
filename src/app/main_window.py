@@ -20,7 +20,8 @@ from core import params as P
 from core import project_io
 from core import slope as slope_mod
 from core.config import Config
-from core.exporter import COORD_SYSTEMS, export_all
+from core.exporter import (COORD_SYSTEMS, export_all,
+                           export_bridge_dam_csv)
 from core.model import Project, SectionResult, TerrainInfo
 from core.reader import load_folder
 from core.solver import solve_section
@@ -38,10 +39,13 @@ from .section_view import PICK_LABELS, SectionView
 from .loss_dialog import LossDialog
 from .bridge_dialog import BridgeDialog
 from .bridge_outline_dialog import BridgeOutlineDialog
-from core.bridge_outline import (analyze_outline_for_section,
+from .dam_dialog import DamDialog
+from core.bridge_outline import (analyze_dam_for_section,
+                                analyze_outline_for_section,
                                 clamp_backwater_ratio,
+                                validate_dam_name,
                                 validate_name as validate_bridge_name)
-from core.model import BridgeOutline
+from core.model import BridgeOutline, DamOutline
 
 # 载入数据后自动填补空参数用的默认值（原「参数集 xlsx」不提供，见 Q12）。
 # 只是让三张图不至于空着的兜底值，用户需按实际取值修改。
@@ -172,6 +176,20 @@ class MainWindow(QMainWindow):
         self.dlg_bridge_outline.visibilityChanged.connect(
             self._on_bridge_visibility_changed)
         self.dlg_bridge_outline.groupChanged.connect(self._on_manual_group_changed)
+        self.dlg_bridge_outline.exportRequested.connect(
+            self._export_bridge_dam_csv)
+
+        # 坝信息窗口：本组手动点画的坝（只有坝顶线）与面积统计
+        self.dlg_dam = DamDialog(self)
+        self.dlg_dam.createRequested.connect(self._on_dam_outline_create)
+        self.dlg_dam.editRequested.connect(self._on_dam_outline_edit)
+        self.dlg_dam.renameRequested.connect(self._on_dam_renamed)
+        self.dlg_dam.deleteRequested.connect(self._on_dam_deleted)
+        self.dlg_dam.locateRequested.connect(self._on_dam_located)
+        self.dlg_dam.ratioChanged.connect(self._on_dam_ratio_changed)
+        self.dlg_dam.visibilityChanged.connect(self._on_dam_visibility_changed)
+        self.dlg_dam.groupChanged.connect(self._on_manual_group_changed)
+        self.dlg_dam.exportRequested.connect(self._export_bridge_dam_csv)
 
         self.dlg_settings.changed.connect(self._on_settings_changed)
         self.dlg_settings.thresholdsChanged.connect(self._on_thresholds_changed)
@@ -259,9 +277,9 @@ class MainWindow(QMainWindow):
             "手动指定成灾水位。只能在断面形态图上拾取实测测点；"
             "跟随左侧当前选中的断面。")
         act_disaster.triggered.connect(self._open_disaster_dialog)
-        # 碍洪构筑物：桥断面投影 + 桥涵信息（手动桥涵轮廓）归入同一菜单栏
+        # 碍洪构筑物：桥断面投影 + 桥涵信息 + 坝信息归入同一菜单栏
         m_barrier = mb.addMenu("碍洪构筑物")
-        m_barrier.setToolTip("碍洪构筑物相关功能：桥断面投影、桥涵信息")
+        m_barrier.setToolTip("碍洪构筑物相关功能：桥断面投影、桥涵信息、坝信息")
         act_bridge = m_barrier.addAction("桥断面投影")
         act_bridge.setToolTip(
             "把当前分组保留的桥断面投影叠加到断面图上：按桥断面中点→断面深泓点"
@@ -273,6 +291,12 @@ class MainWindow(QMainWindow):
             "新建/重命名/删除/编辑顶点/定位，并展示沟宽、沟深、S_上、S_下、S_结构、"
             "阻水面积比、库容与各孔明细。")
         act_bridge_outline.triggered.connect(self._open_bridge_outline_dialog)
+        act_dam = m_barrier.addAction("坝信息")
+        act_dam.setToolTip(
+            "本组所有横断面上手动点画的坝（只有坝顶线，紫实线；上缘线以下均为坝体）："
+            "新建/重命名/删除/编辑顶点/定位，并展示沟宽、沟深、阻水面积比、库容、"
+            "S_上、S_结构 与坝体区段明细。")
+        act_dam.triggered.connect(self._open_dam_dialog)
 
         m_help = mb.addMenu("帮助")
         act_about = m_help.addAction("关于…")
@@ -330,6 +354,8 @@ class MainWindow(QMainWindow):
         self.view_section.pickMissed.connect(self._on_pick_missed)
         self.view_section.bridgeCommitted.connect(self._on_bridge_committed)
         self.view_section.bridgeEdited.connect(self._on_bridge_edited)
+        self.view_section.damCommitted.connect(self._on_dam_committed)
+        self.view_section.damEdited.connect(self._on_dam_edited)
         self.view_section.bridgeNotice.connect(
             lambda msg: self.lbl_status.setText(msg))
         self.tabs = QTabWidget()
@@ -1104,6 +1130,222 @@ class MainWindow(QMainWindow):
             show_bridge=bool(getattr(self.cfg, "show_bridge_outlines", True)))
         self.dlg_bridge_outline.popup()
 
+    # ---------------- 坝信息（手动坝轮廓，仅坝顶线）----------------
+    def _open_dam_dialog(self):
+        if self.project is None:
+            QMessageBox.information(self, "提示", "请先载入数据。")
+            return
+        if not self.project.profile_lines:
+            QMessageBox.information(self, "提示", "工程里没有纵断面线。")
+            return
+        sec = self._current_section()
+        self.dlg_dam.set_context(
+            self.project, max(self.lst_lines.currentRow(), 0),
+            sec.name if sec is not None else None,
+            show_dam=bool(getattr(self.cfg, "show_dams", True)))
+        self.dlg_dam.popup()
+
+    def _on_dam_ratio_changed(self, line_idx: int, sec_name: str, name: str,
+                              ratio: float):
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        dam = next((d for d in sec.dam_outlines if d.name == name), None)
+        if dam is None:
+            return
+        dam.backwater_ratio = clamp_backwater_ratio(ratio)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.lbl_status.setText(
+            f"坝「{name}」雍水比降系数 k = {dam.backwater_ratio:.4f}"
+            f"（Jb = k × 断面比降 J），相关数据已更新。")
+
+    def _on_dam_visibility_changed(self, show: bool):
+        """「坝信息」窗口的「隐藏坝」开关：只影响显示与绘制入口，不改数据。"""
+        show = bool(show)
+        self.cfg.show_dams = show
+        was_draw = False
+        vs = self.view_section
+        if (not show and vs.bridge_mode is not None
+                and vs.outline_kind == "dam"):
+            if vs.bridge_mode == "edit":
+                self._dam_edit_target = self._current_section()
+                try:
+                    vs.finish_bridge_edit()
+                finally:
+                    self._dam_edit_target = None
+            else:
+                was_draw = True
+                vs.cancel_bridge_mode(notify=False, refresh=False)
+        self._set_dirty()
+        self._refresh_current_views()
+        if show:
+            self.lbl_status.setText(
+                "已显示坝：断面形态图恢复显示坝顶线与坝体面积信息。")
+        else:
+            msg = ("已隐藏坝：断面形态图不再显示坝顶线与面积信息，"
+                   "也不能新建/编辑顶点（数据与表格保留）。")
+            if was_draw:
+                msg += " 未完成的坝绘制已取消。"
+            self.lbl_status.setText(msg)
+
+    def _on_dam_outline_create(self, line_idx: int, sec_name: str, name: str):
+        if self.project is None:
+            return
+        if not getattr(self.cfg, "show_dams", True):
+            QMessageBox.information(
+                self, "已隐藏坝",
+                "当前已勾选「隐藏坝」。\n\n"
+                "请先在「坝信息」窗口取消勾选「隐藏坝」，再新建坝。")
+            return
+        if not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        err = validate_dam_name(ln, name)
+        if err:
+            QMessageBox.warning(self, "无法新建坝", err)
+            return
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            QMessageBox.warning(self, "无法新建坝",
+                                f"找不到断面「{sec_name}」，它可能已被删除。")
+            return
+        if not self.view_section.begin_dam_draw(name):
+            QMessageBox.warning(self, "无法开始绘制",
+                                "当前没有可用的断面数据，无法开始画线。")
+            return
+        self.raise_()
+        self.activateWindow()
+        self.lbl_status.setText(
+            f"正在新建坝「{name}」：请在「断面形态」图上逐点点击画"
+            f"【坝顶线（紫色）】，右键或 Enter 完成保存。")
+
+    def _on_dam_outline_edit(self, line_idx: int, sec_name: str, name: str):
+        if not getattr(self.cfg, "show_dams", True):
+            QMessageBox.information(
+                self, "已隐藏坝",
+                "当前已勾选「隐藏坝」。\n\n"
+                "请先在「坝信息」窗口取消勾选「隐藏坝」，再编辑顶点。")
+            return
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            QMessageBox.warning(self, "无法编辑",
+                                f"找不到断面「{sec_name}」，它可能已被删除。")
+            return
+        if not self.view_section.begin_dam_edit(name):
+            QMessageBox.warning(self, "无法编辑",
+                                f"断面「{sec_name}」上找不到坝「{name}」，"
+                                f"或它的轮廓数据无效。")
+            return
+        self.raise_()
+        self.activateWindow()
+        self.lbl_status.setText(
+            f"正在编辑坝「{name}」：按住拖动紫色坝顶线的顶点微调；"
+            f"Ctrl+Z 撤销；右键 / Enter / Esc 结束编辑。")
+
+    def _on_dam_committed(self, name: str, upper):
+        sec = self._current_section()
+        if sec is None:
+            return
+        dam = DamOutline(name=name,
+                         upper=[(float(p[0]), float(p[1])) for p in upper])
+        existing = sec.dam_outlines
+        for i, old in enumerate(existing):
+            if old.name == name:
+                existing[i] = dam
+                break
+        else:
+            existing.append(dam)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.view_section.set_active_dam(name)
+        self.dlg_dam.select_dam(sec.name, name)
+        res = analyze_dam_for_section(sec, dam)
+        msg = (f"坝「{name}」已保存到断面 {sec.name}："
+               f"S上=S结构={res.s_structure:.2f} m²，"
+               f"沟宽={res.trench_width:.2f} m，沟深={res.trench_depth:.2f} m。")
+        if res.warnings:
+            msg += " 告警：" + "；".join(res.warnings[:2])
+        self.lbl_status.setText(msg)
+
+    def _on_dam_edited(self, name: str, upper):
+        target = getattr(self, "_dam_edit_target", None)
+        sec = target if target is not None else self._current_section()
+        if sec is None:
+            return
+        dam = next((d for d in sec.dam_outlines if d.name == name), None)
+        if dam is None:
+            return
+        dam.upper = [(float(p[0]), float(p[1])) for p in upper]
+        self._set_dirty()
+        if target is not None:
+            return
+        self._refresh_current_views()
+        res = analyze_dam_for_section(sec, dam)
+        msg = (f"坝「{name}」轮廓已调整："
+               f"S上=S结构={res.s_structure:.2f} m²，"
+               f"沟宽={res.trench_width:.2f} m，沟深={res.trench_depth:.2f} m。")
+        if res.warnings:
+            msg += " 告警：" + "；".join(res.warnings[:2])
+        self.lbl_status.setText(msg)
+
+    def _on_dam_renamed(self, line_idx: int, sec_name: str, old: str, new: str):
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        err = validate_dam_name(ln, new, exclude=old)
+        if err:
+            QMessageBox.warning(self, "重命名失败", err)
+            self._refresh_current_views()
+            return
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        dam = next((d for d in sec.dam_outlines if d.name == old), None)
+        if dam is None:
+            self._refresh_current_views()
+            return
+        new_name = new.strip()
+        vs = self.view_section
+        if (vs.bridge_mode is not None and vs.outline_kind == "dam"
+                and self._current_section() is sec):
+            vs.cancel_bridge_mode(notify=False, refresh=False)
+        dam.name = new_name
+        self._set_dirty()
+        self._refresh_current_views()
+        self.dlg_dam.select_dam(sec_name, new_name)
+        self.lbl_status.setText(
+            f"已把断面 {sec_name} 的坝「{old}」重命名为「{new_name}」。")
+
+    def _on_dam_deleted(self, line_idx: int, sec_name: str, name: str):
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        before = len(sec.dam_outlines)
+        sec.dam_outlines[:] = [d for d in sec.dam_outlines if d.name != name]
+        if len(sec.dam_outlines) == before:
+            return
+        vs = self.view_section
+        if (vs.bridge_mode is not None and vs.outline_kind == "dam"
+                and self._current_section() is sec):
+            vs.cancel_bridge_mode(notify=False, refresh=False)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.lbl_status.setText(f"已删除断面 {sec_name} 的坝「{name}」。")
+
+    def _on_dam_located(self, line_idx: int, sec_name: str, name: str):
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            return
+        self.view_section.set_active_dam(name)
+        self.lbl_status.setText(f"已定位到断面 {sec_name} 的坝「{name}」。")
+
     def _switch_to_section_for_bridge(self, line_idx: int, sec_name: str):
         """切到指定线/断面并刷新视图；找不到返回 None。"""
         if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
@@ -1144,17 +1386,19 @@ class MainWindow(QMainWindow):
         show = bool(show)
         self.cfg.show_bridge_outlines = show
         was_draw = False
-        if not show and self.view_section.bridge_mode is not None:
-            if self.view_section.bridge_mode == "edit":
+        vs = self.view_section
+        if (not show and vs.bridge_mode is not None
+                and vs.outline_kind == "bridge"):
+            if vs.bridge_mode == "edit":
                 # 退出编辑状态：先剪切两端并写回，再隐藏
                 self._bridge_edit_target = self._current_section()
                 try:
-                    self.view_section.finish_bridge_edit()
+                    vs.finish_bridge_edit()
                 finally:
                     self._bridge_edit_target = None
             else:
                 was_draw = True
-                self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+                vs.cancel_bridge_mode(notify=False, refresh=False)
         self._set_dirty()
         self._refresh_current_views()
         if show:
@@ -1263,10 +1507,12 @@ class MainWindow(QMainWindow):
             self.view_section.cancel_bridge_mode(notify=False, refresh=False)
             return
         self._bridge_edit_target = old_sec
+        self._dam_edit_target = old_sec
         try:
             self.view_section.finish_bridge_edit()
         finally:
             self._bridge_edit_target = None
+            self._dam_edit_target = None
 
     def _on_bridge_edited(self, name: str, lower, upper):
         """顶点拖动 / 撤销 / 退出编辑剪切后：把工作副本写回模型并刷新。"""
@@ -1308,8 +1554,10 @@ class MainWindow(QMainWindow):
             self._refresh_current_views()
             return
         new_name = new.strip()
-        if self.view_section.bridge_mode is not None and self._current_section() is sec:
-            self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+        vs = self.view_section
+        if (vs.bridge_mode is not None and vs.outline_kind == "bridge"
+                and self._current_section() is sec):
+            vs.cancel_bridge_mode(notify=False, refresh=False)
         outline.name = new_name
         self._set_dirty()
         self._refresh_current_views()
@@ -1328,9 +1576,10 @@ class MainWindow(QMainWindow):
         sec.bridge_outlines[:] = [b for b in sec.bridge_outlines if b.name != name]
         if len(sec.bridge_outlines) == before:
             return
-        if (self.view_section.bridge_mode is not None
+        vs = self.view_section
+        if (vs.bridge_mode is not None and vs.outline_kind == "bridge"
                 and self._current_section() is sec):
-            self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+            vs.cancel_bridge_mode(notify=False, refresh=False)
         self._set_dirty()
         self._refresh_current_views()
         self.lbl_status.setText(f"已删除断面 {sec_name} 的桥涵「{name}」。")
@@ -1572,6 +1821,9 @@ class MainWindow(QMainWindow):
         self.dlg_bridge_outline.set_context(
             self.project, idx, sec.name if sec is not None else None,
             show_bridge=bool(getattr(self.cfg, "show_bridge_outlines", True)))
+        self.dlg_dam.set_context(
+            self.project, idx, sec.name if sec is not None else None,
+            show_dam=bool(getattr(self.cfg, "show_dams", True)))
 
     def _current_section(self):
         ln = self._current_line()
@@ -1834,7 +2086,9 @@ class MainWindow(QMainWindow):
                                        hydro1d_level=hy_lvl,
                                        bridge_projs=bridge_projs,
                                        bridge_visible=bool(getattr(
-                                           self.cfg, "show_bridge_outlines", True)))
+                                           self.cfg, "show_bridge_outlines", True)),
+                                       dam_visible=bool(getattr(
+                                           self.cfg, "show_dams", True)))
             self.view_rating.set_data(ordered, sec.name)
         else:
             self.view_rating.set_data(ordered, None)
@@ -2072,6 +2326,29 @@ class MainWindow(QMainWindow):
             f"已按地理位置写入 {len(rows)} 个断面的设计流量（其中 {changed} 个断面的值发生变化）。")
 
     # ---------------- 导出 ----------------
+    def _export_bridge_dam_csv(self):
+        """导出「桥坝信息表.csv」：整个工程的所有桥涵（A）与坝（B）合成一张表。"""
+        if self.project is None:
+            QMessageBox.information(self, "提示", "请先载入数据。")
+            return
+        # 若当前正在编辑顶点，先结束编辑（剪切两端并写回），保证导出的是最新线形
+        self._finish_bridge_edit_before_switch()
+        start = os.path.join(self.cfg.output_dir or app_root(), "桥坝信息表.csv")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出桥坝信息表", start, "CSV 文件 (*.csv)")
+        if not path:
+            return
+        try:
+            n = export_bridge_dam_csv(path, self.project, self.cfg)
+        except Exception as e:
+            QMessageBox.critical(self, "导出失败", f"{e}\n\n{traceback.format_exc()}")
+            return
+        self.lbl_status.setText(f"桥坝信息表已导出到：{path}（共 {n} 行）")
+        if n == 0:
+            QMessageBox.information(
+                self, "导出完成",
+                f"已生成表头，但当前工程没有桥涵或坝数据。\n{path}")
+
     def _export(self):
         if self.project is None:
             QMessageBox.information(self, "提示", "请先载入数据。")

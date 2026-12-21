@@ -36,7 +36,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
-from .model import BridgeOutline, Section
+from .model import BridgeOutline, DamOutline, Section
 
 EPS = 1e-9
 #: 交点 / 断点去重用的 s 容差 (m)
@@ -577,13 +577,14 @@ def _analyze_edge(ground: list[tuple[float, float]],
 
 def _structure_area(ground: list[tuple[float, float]],
                     upper: list[tuple[float, float]],
-                    lower: list[tuple[float, float]]
-                    ) -> tuple[float, list[list[tuple[float, float]]], list[str]]:
+                    lower: list[tuple[float, float]],
+                    *, dam: bool = False) -> tuple[float, list[list[tuple[float, float]]], list[str]]:
     """结构自身面积：平面区域差 `上缘填充区 \\ 下缘填充区`（均在地面以上）。
 
     返回 `(面积, 填充条带多边形列表, 告警)`。正常情况下面积等于
     `S_上 − S_下`；下缘跑到上缘上方（画错）的区段不计入并告警。
-    支持非单调边线与竖直段。
+    支持非单调边线与竖直段。`dam=True` 表示坝（只有上缘线，整个上缘线
+    以下都是坝体）：不检查/告警下缘缺失，面积即上缘填充区面积。
     """
     warnings: list[str] = []
     polygons: list[list[tuple[float, float]]] = []
@@ -658,24 +659,25 @@ def _structure_area(ground: list[tuple[float, float]],
     if inverted:
         warnings.append("下缘线高于上缘线（画错），该区段不计入结构面积")
 
-    if has_lower:
-        # 下缘线端点悬空在地面以上（且上缘在地面以上）-> 视为没画完
-        for pt in (lower[0], lower[-1]):
-            g = _ground_at(ground_segs, pt[0])
-            if g is not None and pt[1] > g[0] + EPS:
-                up_above = any(
-                    q[1] > g[0] + EPS
-                    for p in up_pieces for q in p)
-                if up_above:
-                    warnings.append(
-                        "下缘线未覆盖上缘线高于地面的全部区段，缺失段按地面线闭合")
-                    break
-        if not lo_pieces:
+    if not dam:
+        if has_lower:
+            # 下缘线端点悬空在地面以上（且上缘在地面以上）-> 视为没画完
+            for pt in (lower[0], lower[-1]):
+                g = _ground_at(ground_segs, pt[0])
+                if g is not None and pt[1] > g[0] + EPS:
+                    up_above = any(
+                        q[1] > g[0] + EPS
+                        for p in up_pieces for q in p)
+                    if up_above:
+                        warnings.append(
+                            "下缘线未覆盖上缘线高于地面的全部区段，缺失段按地面线闭合")
+                        break
+            if not lo_pieces:
+                warnings.append(
+                    "下缘线未覆盖上缘线高于地面的全部区段，缺失段按地面线闭合")
+        else:
             warnings.append(
                 "下缘线未覆盖上缘线高于地面的全部区段，缺失段按地面线闭合")
-    else:
-        warnings.append(
-            "下缘线未覆盖上缘线高于地面的全部区段，缺失段按地面线闭合")
     return area, polygons, warnings
 
 
@@ -837,7 +839,8 @@ def _upper_z_values_at(pts: list[tuple[float, float]], s: float) -> list[float]:
 
 def _attach_metrics(res: BridgeOutlineResult,
                     upper_pts: list[tuple[float, float]],
-                    slope, thalweg_s, thalweg_z) -> None:
+                    slope, thalweg_s, thalweg_z,
+                    *, dam: bool = False) -> None:
     """附加计算：沟宽 / 沟深 / 断面面积 / 雍水比降 / 长度 / 阻水面积比 / 库容。
 
     全部按当前几何与断面比降实时计算；无法计算的项保持 NaN 并尽可能给出告警。
@@ -845,7 +848,9 @@ def _attach_metrics(res: BridgeOutlineResult,
     res.section_area = res.s_upper
 
     # ---- 沟宽：单孔=净宽，多孔=最右孔右边界 - 最左孔左边界（含墩宽）----
-    regs = res.lower.regions
+    # 坝没有下缘线/桥孔：沟宽 = 上缘高于地面的最左交点 → 最右交点（含中间
+    # 下穿地面的缺口）。
+    regs = res.upper.regions if dam else res.lower.regions
     if regs:
         left = min(r.left[0] for r in regs)
         right = max(r.right[0] for r in regs)
@@ -959,6 +964,71 @@ def analyze_bridge_outline(sec_s, sec_z, outline: BridgeOutline,
     return res
 
 
+def analyze_dam_outline(sec_s, sec_z, dam: DamOutline,
+                        *, slope=None, thalweg_s=None, thalweg_z=None,
+                        ) -> BridgeOutlineResult:
+    """计算一个坝（只有上缘线 / 坝顶线）的几何量与附加指标。
+
+    坝体为整个上缘线以下（地面以上部分）：`S_上 = 坝体面积`，
+    `S_下 = 0`，`S_结构 = S_上`，阻水面积比恒为 1（100%）。其余指标
+    （沟宽 / 沟深 / 断面面积 / 雍水比降 / 雍水深泓线长度 / 库容）与桥涵
+    同口径；`structure_polygons` 为坝体填充条带，供断面图绘制灰色阴影。
+    """
+    ground = _prepare_ground(sec_s, sec_z)
+    res = BridgeOutlineResult(name=getattr(dam, "name", "") or "")
+    res.backwater_ratio = clamp_backwater_ratio(
+        getattr(dam, "backwater_ratio", RATIO_DEFAULT))
+    if len(ground) < 2:
+        res.warnings.append("断面地面线数据无效，无法计算坝面积")
+        return res
+
+    upper_pts, up_err = prepare_polyline(getattr(dam, "upper", None))
+    if up_err:
+        res.warnings.append(f"上缘线无效：{up_err}")
+    else:
+        res.upper, w = _analyze_edge(ground, upper_pts, "上缘线")
+        res.s_upper = res.upper.area
+        res.warnings.extend(w)
+
+    # 两端埋入地面以下的部分本应被剪掉；若剪完不足 2 点（保留原样）则告警
+    ground_segs = list(zip(ground[:-1], ground[1:]))
+    if not up_err and len(upper_pts) >= 2:
+        _t, _chg, warn = _trim_prepared_to_ground(upper_pts, ground,
+                                                  ground_segs)
+        if warn:
+            res.warnings.append(f"上缘线：{warn}")
+
+    if not up_err and len(ground) >= 2:
+        res.s_structure, res.structure_polygons, w = _structure_area(
+            ground, upper_pts, [], dam=True)
+        res.warnings.extend(w)
+    else:
+        res.s_structure = 0.0
+        res.structure_polygons = []
+    res.s_lower = 0.0
+    res.span_count = 0
+    res.section_area = res.s_upper
+    if slope is not None or thalweg_s is not None or thalweg_z is not None:
+        _attach_metrics(res, upper_pts if not up_err else [],
+                        slope, thalweg_s, thalweg_z, dam=True)
+    return res
+
+
+def analyze_dam_for_section(sec: Section, dam: DamOutline
+                            ) -> BridgeOutlineResult:
+    """按整个断面上下文计算坝（几何 + 比降/深泓相关指标）。"""
+    ts, tz = section_thalweg(sec)
+    slope = getattr(getattr(sec, "params", None), "slope", float("nan"))
+    return analyze_dam_outline(sec.s, sec.z, dam,
+                               slope=slope, thalweg_s=ts, thalweg_z=tz)
+
+
+def analyze_dams_of_section(sec: Section) -> list[BridgeOutlineResult]:
+    """一个断面上所有坝轮廓的计算结果（顺序与 `sec.dam_outlines` 一致）。"""
+    return [analyze_dam_for_section(sec, d)
+            for d in (getattr(sec, "dam_outlines", None) or [])]
+
+
 def section_thalweg(sec: Section) -> tuple[float, float]:
     """断面当前生效深泓点的 (起点距 s, 高程 z)；无效返回 (NaN, NaN)。"""
     try:
@@ -1019,3 +1089,34 @@ def suggest_name(line) -> str:
     while f"桥涵{i}" in used:
         i += 1
     return f"桥涵{i}"
+
+
+def line_dam_names(line) -> list[str]:
+    """一条纵断面线（组）里所有坝的名称（跨断面，与桥涵名各自独立）。"""
+    out: list[str] = []
+    for sec in (getattr(line, "sections", None) or []):
+        for d in (getattr(sec, "dam_outlines", None) or []):
+            out.append(d.name)
+    return out
+
+
+def validate_dam_name(line, name: str, exclude: Optional[str] = None) -> Optional[str]:
+    """新建/重命名坝时的名称校验：非空 + 本组坝名唯一（不与桥涵混用）。"""
+    nm = (name or "").strip()
+    if not nm:
+        return "坝名称不能为空"
+    if len(nm) > 60:
+        return "坝名称过长（最多 60 个字符）"
+    for other in line_dam_names(line):
+        if other == nm and other != exclude:
+            return f"本组已有同名坝「{nm}」，请换一个名称"
+    return None
+
+
+def suggest_dam_name(line) -> str:
+    """新建坝对话框默认名称：坝1、坝2…（避开本组已有的坝名）。"""
+    used = set(line_dam_names(line))
+    i = 1
+    while f"坝{i}" in used:
+        i += 1
+    return f"坝{i}"

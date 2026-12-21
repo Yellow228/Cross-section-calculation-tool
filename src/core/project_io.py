@@ -34,8 +34,8 @@ from datetime import datetime
 from typing import Optional
 
 from .config import Config
-from .model import (BridgeOutline, ProfileData, ProfileLine, Project, Section,
-                    SectionParams)
+from .model import (BridgeOutline, DamOutline, ProfileData, ProfileLine,
+                    Project, Section, SectionParams)
 
 FORMAT_ID = "duanmian-project"
 # v2：断面新增「手动覆盖」字段（深泓点 / 分区边界 / 成灾水位），见 model.Section。
@@ -232,6 +232,72 @@ def _outlines_from_list(raw) -> list:
     return out
 
 
+def _dams_to_list(raw) -> list:
+    """手动坝轮廓 -> JSON 数组 [{name, upper:[[s,z]], backwater_ratio}]。"""
+    out = []
+    for d in (raw or []):
+        name = getattr(d, "name", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+
+        def pts(lst):
+            res = []
+            for p in (lst or []):
+                try:
+                    s, z = float(p[0]), float(p[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if math.isfinite(s) and math.isfinite(z):
+                    res.append([s, z])
+            return res
+
+        from .bridge_outline import RATIO_DEFAULT, clamp_backwater_ratio
+        out.append({
+            "name": name.strip(),
+            "upper": pts(getattr(d, "upper", None)),
+            "backwater_ratio": clamp_backwater_ratio(
+                getattr(d, "backwater_ratio", RATIO_DEFAULT)),
+        })
+    return out
+
+
+def _dams_from_list(raw) -> list:
+    """JSON 数组 -> 手动坝轮廓列表；脏项跳过，缺键（旧工程）读成空。"""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+
+        def pts(lst):
+            res = []
+            if not isinstance(lst, list):
+                return res
+            for p in lst:
+                if not isinstance(p, (list, tuple)) or len(p) < 2:
+                    continue
+                try:
+                    s, z = float(p[0]), float(p[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(s) and math.isfinite(z):
+                    res.append((s, z))
+            return res
+
+        from .bridge_outline import RATIO_DEFAULT, clamp_backwater_ratio
+        out.append(DamOutline(
+            name=name.strip(),
+            upper=pts(item.get("upper")),
+            backwater_ratio=clamp_backwater_ratio(
+                item.get("backwater_ratio", RATIO_DEFAULT)),
+        ))
+    return out
+
+
 def _loss_overrides_from_dict(raw) -> dict:
     """JSON 对象 -> {(断面名): (收缩, 扩张)}。
 
@@ -303,8 +369,9 @@ def _section_to_dict(s: Section) -> dict:
         "zone_left": _oint(s.zone_left),
         "zone_right": _oint(s.zone_right),
         "disaster_idx_manual": _oint(s.disaster_idx_manual),
-        # 手动点画的桥涵轮廓（缺该键的旧工程读成空列表，不 bump 版本）
+        # 手动点画的桥涵 / 坝轮廓（缺该键的旧工程读成空列表，不 bump 版本）
         "bridge_outlines": _outlines_to_list(s.bridge_outlines),
+        "dam_outlines": _dams_to_list(getattr(s, "dam_outlines", None)),
     }
 
 
@@ -323,6 +390,7 @@ def _section_from_dict(d: dict) -> Section:
         zone_right=_oint(d.get("zone_right")),
         disaster_idx_manual=_oint(d.get("disaster_idx_manual")),
         bridge_outlines=_outlines_from_list(d.get("bridge_outlines")),
+        dam_outlines=_dams_from_list(d.get("dam_outlines")),
     )
 
 

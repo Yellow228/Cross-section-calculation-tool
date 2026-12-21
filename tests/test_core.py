@@ -31,7 +31,10 @@ from core import edit, exporter, params, project_io, slope, version
 from core import bridge_outline as bridge_mod
 from core.bridge_outline import (analyze_bridge_outline, line_bridge_names,
                                  prepare_polyline, suggest_name, validate_name)
-from core.model import BridgeOutline
+from core.model import BridgeOutline, DamOutline
+from core.bridge_outline import (analyze_dam_for_section, analyze_dam_outline,
+                                 suggest_dam_name, trim_to_ground,
+                                 validate_dam_name)
 
 TOL = 1e-9
 
@@ -1011,6 +1014,89 @@ class TestShowBridgeOutlinesSetting(unittest.TestCase):
         data["config"].pop("show_bridge_outlines", None)
         _p, cfg3, _m = project_io.dict_to_project(data)
         self.assertTrue(cfg3.show_bridge_outlines)
+
+
+class TestBridgeDamExport(unittest.TestCase):
+    """「桥坝信息表」CSV：桥涵(A)与坝(B)合为一张表，列与格式固定。"""
+
+    def _project(self, slope=0.02):
+        s = [float(i) for i in range(11)]
+        sec = Section(name="S1", x=s, y=[0.0] * 11, s=s, z=[0.0] * 11,
+                      params=SectionParams("S1", slope, 0.03, 10.0))
+        sec.thalweg_manual = 5
+        sec.bridge_outlines = [BridgeOutline(
+            "桥涵1", [(2, 3), (8, 3)], [(1, 5.5), (9, 5.5)])]
+        sec.dam_outlines = [DamOutline("坝1", [(2, 6), (8, 6)])]
+        return Project(profile_lines=[ProfileLine("L1", [sec])])
+
+    def test_csv_header_rows_and_formats(self):
+        import csv as _csv
+        import tempfile
+        proj = self._project()
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "桥坝信息表.csv")
+            n = exporter.export_bridge_dam_csv(p, proj, Config())
+            self.assertEqual(n, 2)
+            raw = open(p, "rb").read()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))  # UTF-8 BOM
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                rows = list(_csv.reader(f))
+        self.assertEqual(rows[0], [
+            "名称", "类型", "沟宽", "沟深", "断面形态", "断面面积",
+            "雍水水面比降", "雍水深泓线长度", "阻水面积比", "库容"])
+        self.assertEqual(len(rows), 3)
+        b, d = rows[1], rows[2]
+        self.assertEqual((b[0], b[1], b[4]), ("桥涵1", "A", "E"))
+        self.assertEqual((d[0], d[1], d[4]), ("坝1", "B", "E"))
+        self.assertEqual(b[2], "6.00")          # 沟宽
+        self.assertEqual(b[3], "5.50")          # 沟深
+        self.assertEqual(b[5], "44.00")         # 断面面积 = S_上
+        self.assertEqual(b[6], "0.01000")       # 雍水水面比降 = 0.5*0.02
+        exp_l = 5.5 / 0.01 * math.sqrt(1.0 + 0.01 ** 2)
+        self.assertEqual(b[7], f"{exp_l:.2f}")
+        self.assertEqual(b[8], "59%")           # 阻水面积比 = 26/44 的整数百分比
+        exp_storage = 44.0 * exp_l / 3.0 / 10000.0
+        self.assertEqual(b[9], f"{exp_storage:.3f}")   # 库容保留 3 位小数
+        # 坝：S_下=0、S_结构=S_上 -> 阻水面积比 100%
+        self.assertEqual(d[2], "6.00")
+        self.assertEqual(d[3], "6.00")
+        self.assertEqual(d[5], "36.00")
+        self.assertEqual(d[8], "100%")
+
+    def test_uncomputable_fields_are_blank(self):
+        import csv as _csv
+        import tempfile
+        proj = self._project(slope=float("nan"))
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "桥坝信息表.csv")
+            exporter.export_bridge_dam_csv(p, proj, Config())
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                rows = list(_csv.reader(f))
+        # 比降缺失：雍水水面比降 / 长度 / 库容写空；沟宽沟深与几何面积照算
+        for row in rows[1:]:
+            self.assertEqual(row[6], "")
+            self.assertEqual(row[7], "")
+            self.assertEqual(row[9], "")
+            self.assertNotEqual(row[5], "")
+        self.assertEqual(rows[1][8], "59%")
+
+    def test_export_all_option_writes_single_table(self):
+        import tempfile
+        proj = self._project()
+        sec = proj.profile_lines[0].sections[0]
+        res, info = solve_section(sec, Config())
+        opts = {k: False for k in (
+            "inundation", "rating", "endpoint", "endpoint_html",
+            "range_raised", "range_design", "disaster", "hydro1d",
+            "hydro_range")}
+        opts["bridge_dam"] = True
+        with tempfile.TemporaryDirectory() as td:
+            written = exporter.export_all(
+                proj, {sec.name: res}, {sec.name: info}, Config(),
+                out_dir=td, options=opts)
+            self.assertEqual(len(written), 1)
+            self.assertTrue(written[0].endswith("桥坝信息表.csv"))
+            self.assertTrue(os.path.isfile(os.path.join(td, "桥坝信息表.csv")))
 
 
 class TestExporter(unittest.TestCase):
@@ -3762,6 +3848,134 @@ class TestBridgeOutline(unittest.TestCase):
         self.assertGreater(r.s_lower, 0.0)
         self.assertAlmostEqual(r.s_structure, r.s_upper - r.s_lower, places=9)
         self.assertEqual(len(bridge_mod.analyze_section(sec)), 1)
+
+
+class TestDamOutline(unittest.TestCase):
+    """坝轮廓（只有上缘线 / 坝顶线）：S_下=0、S_结构=S_上、阻水比 100%。"""
+
+    def test_basic_metrics_and_service_polygons(self):
+        gs = [0.0, 5.0, 10.0]
+        gz = [10.0, 0.0, 10.0]
+        dam = DamOutline("坝1", [(1.0, 6.0), (9.0, 6.0)])
+        r = analyze_dam_outline(gs, gz, dam, slope=0.02,
+                                thalweg_s=5.0, thalweg_z=0.0)
+        # 地面线在 s=2 与 s=8 处高程为 6：坝体为底 6、高 6 的三角形
+        self.assertAlmostEqual(r.s_upper, 18.0, places=9)
+        self.assertEqual(r.s_lower, 0.0)
+        self.assertAlmostEqual(r.s_structure, 18.0, places=9)
+        self.assertEqual(r.span_count, 0)
+        self.assertAlmostEqual(r.trench_width, 6.0, places=9)
+        self.assertAlmostEqual(r.trench_depth, 6.0, places=9)
+        self.assertAlmostEqual(r.section_area, 18.0, places=9)
+        self.assertAlmostEqual(r.slope_j, 0.02, places=12)
+        self.assertAlmostEqual(r.backwater_ratio, 0.5, places=12)
+        self.assertAlmostEqual(r.backwater_slope, 0.01, places=12)
+        L = 6.0 / 0.01 * math.sqrt(1.0 + 0.01 ** 2)
+        self.assertAlmostEqual(r.backwater_length, L, places=6)
+        self.assertAlmostEqual(r.blockage_ratio, 1.0, places=9)
+        self.assertAlmostEqual(r.storage, 18.0 * L / 3.0 / 10000.0,
+                               places=9)
+        self.assertEqual(r.warnings, [])
+        # 阴影多边形面积之和应等于 S_结构
+        poly_area = 0.0
+        for poly in r.structure_polygons:
+            for i in range(len(poly)):
+                x1, y1 = poly[i]
+                x2, y2 = poly[(i + 1) % len(poly)]
+                poly_area += 0.5 * (x1 * y2 - x2 * y1)
+        self.assertAlmostEqual(abs(poly_area), r.s_structure, places=9)
+
+    def test_stepped_crest_and_multi_region_width(self):
+        # 非单调/带竖直段坝顶线：允许
+        r = analyze_dam_outline(
+            [0.0, 10.0], [0.0, 0.0],
+            DamOutline("D", [(1, 4), (3, 4), (3, 6), (6, 6), (6, 4), (9, 4)]),
+            slope=0.01, thalweg_s=5.0, thalweg_z=0.0)
+        self.assertAlmostEqual(r.trench_width, 8.0, places=9)
+        self.assertAlmostEqual(r.trench_depth, 6.0, places=9)
+        self.assertAlmostEqual(r.s_upper, 38.0, places=9)
+        self.assertAlmostEqual(r.s_structure, r.s_upper, places=9)
+        self.assertAlmostEqual(r.blockage_ratio, 1.0, places=9)
+
+        # 上缘中间下穿地面 -> 两个高于地面的连通区；沟宽取最左到最右（含缺口）
+        gs = [0.0, 10.0, 11.0, 12.0, 13.0]
+        gz = [0.0, 0.0, 5.0, 5.0, 0.0]
+        r2 = analyze_dam_outline(gs, gz, DamOutline("D", [(0, 3), (13, 3)]),
+                                 slope=0.01, thalweg_s=1.0, thalweg_z=0.0)
+        self.assertEqual(len(r2.upper.regions), 2)
+        self.assertAlmostEqual(r2.trench_width, 13.0, places=9)
+        self.assertAlmostEqual(r2.s_upper, 31.8, places=9)
+
+    def test_trim_names_independent_and_project_io(self):
+        gs = [0.0, 5.0, 10.0]
+        gz = [10.0, 0.0, 10.0]
+        # 坝顶线两端埋在土体里 -> 剪切到与地面线的交点
+        pts, changed, warn = trim_to_ground([(1.0, 6.0), (9.0, 6.0)], gs, gz)
+        self.assertTrue(changed)
+        self.assertIsNone(warn)
+        self.assertAlmostEqual(pts[0][0], 2.0, places=9)
+        self.assertAlmostEqual(pts[0][1], 6.0, places=9)
+        self.assertAlmostEqual(pts[-1][0], 8.0, places=9)
+
+        sec = Section(name="S1", x=gs, y=[0.0] * 3, s=gs, z=gz,
+                      params=SectionParams("S1", 0.01, 0.03, 10.0))
+        sec.bridge_outlines = [BridgeOutline("桥涵1", [(2, 1), (8, 1)],
+                                             [(1, 5), (9, 5)])]
+        sec.dam_outlines = [DamOutline("坝1", [(2, 6), (8, 6)],
+                                       backwater_ratio=0.4)]
+        line = ProfileLine("L", [sec])
+        # 坝名与桥涵名各自独立、组内唯一
+        self.assertIsNone(validate_dam_name(line, "桥涵1"))
+        self.assertIsNotNone(validate_dam_name(line, "坝1"))
+        self.assertIsNone(validate_dam_name(line, "坝1", exclude="坝1"))
+        self.assertEqual(suggest_dam_name(line), "坝2")
+        self.assertEqual(suggest_dam_name(
+            ProfileLine("L2", [Section("S", gs, [0.0] * 3, gs, gz)])), "坝1")
+
+        sec.bridge_outlines = []          # 便于检查纯坝项目往返
+        proj = Project(profile_lines=[line])
+        data = project_io.project_to_dict(proj, Config())
+        sd = data["profile_lines"][0]["sections"][0]
+        self.assertEqual(sd["dam_outlines"][0]["name"], "坝1")
+        self.assertAlmostEqual(sd["dam_outlines"][0]["backwater_ratio"], 0.4)
+        proj2, _c, _m = project_io.dict_to_project(data)
+        d2 = proj2.profile_lines[0].sections[0].dam_outlines[0]
+        self.assertEqual(d2.name, "坝1")
+        self.assertEqual(d2.upper, [(2.0, 6.0), (8.0, 6.0)])
+        self.assertAlmostEqual(d2.backwater_ratio, 0.4)
+        # 旧工程缺 dam_outlines -> 空列表；缺 backwater_ratio -> 默认 0.5
+        sd.pop("dam_outlines")
+        proj3, _c3, _m3 = project_io.dict_to_project(data)
+        self.assertEqual(proj3.profile_lines[0].sections[0].dam_outlines, [])
+        data2 = project_io.project_to_dict(proj, Config())
+        data2["profile_lines"][0]["sections"][0]["dam_outlines"][0].pop(
+            "backwater_ratio", None)
+        proj4, _c4, _m4 = project_io.dict_to_project(data2)
+        self.assertAlmostEqual(
+            proj4.profile_lines[0].sections[0].dam_outlines[0].backwater_ratio,
+            0.5)
+
+        # 断面上下文计算（深泓点 + 断面比降）
+        sec2 = Section("S1", gs, [0.0] * 3, gs, gz,
+                       params=SectionParams("S1", 0.02, 0.03, 10.0))
+        sec2.dam_outlines = [DamOutline("坝1", [(2, 6), (8, 6)])]
+        r = analyze_dam_for_section(sec2, sec2.dam_outlines[0])
+        self.assertAlmostEqual(r.trench_depth, 6.0, places=9)
+        self.assertAlmostEqual(r.backwater_slope, 0.01, places=12)
+        self.assertAlmostEqual(r.blockage_ratio, 1.0, places=9)
+
+    def test_show_dams_config_default_and_roundtrip(self):
+        cfg = Config()
+        self.assertTrue(cfg.show_dams)
+        cfg.show_dams = False
+        proj = Project(profile_lines=[ProfileLine(name="L", sections=[])])
+        data = project_io.project_to_dict(proj, cfg)
+        self.assertFalse(data["config"]["show_dams"])
+        _p, cfg2, _m = project_io.dict_to_project(data)
+        self.assertFalse(cfg2.show_dams)
+        data["config"].pop("show_dams", None)
+        _p, cfg3, _m = project_io.dict_to_project(data)
+        self.assertTrue(cfg3.show_dams)
 
 
 if __name__ == "__main__":

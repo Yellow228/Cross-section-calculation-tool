@@ -33,6 +33,7 @@ COLOR_BRIDGE = "#C2185B"     # 桥断面（投影）：玫红虚线，不填充
 COLOR_BRIDGE_LOWER = "#D93025"   # 手动桥涵：下缘线（红实线）
 COLOR_BRIDGE_UPPER = "#1E8E3E"   # 手动桥涵：上缘线（绿实线）
 COLOR_BRIDGE_FILL = "#808080"    # 手动桥涵：结构面积灰色阴影（约 30% 透明度）
+COLOR_DAM_UPPER = "#7B1FA2"      # 手动坝：坝顶线（紫实线）
 
 
 class MplCanvas(FigureCanvasQTAgg):

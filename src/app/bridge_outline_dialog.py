@@ -148,6 +148,8 @@ class BridgeOutlineDialog(QDialog):
     visibilityChanged = Signal(bool)
     #: 窗口内换组 -> 主界面左侧跟着切
     groupChanged = Signal(int)
+    #: 导出「桥坝信息表.csv」（桥涵与坝汇总为一张表）
+    exportRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -269,10 +271,15 @@ class BridgeOutlineDialog(QDialog):
         self.btn_locate = QPushButton("定位")
         self.btn_locate.setToolTip("切换到该桥涵所在断面并高亮显示")
         self.btn_locate.clicked.connect(self._on_locate)
+        self.btn_export = QPushButton("导出桥坝信息表…")
+        self.btn_export.setToolTip(
+            "把本工程全部桥涵（A）与坝（B）汇总导出为同一张 CSV 表「桥坝信息表.csv」")
+        self.btn_export.clicked.connect(lambda: self.exportRequested.emit())
         foot.addWidget(self.btn_new)
         foot.addWidget(self.btn_edit)
         foot.addWidget(self.btn_rename)
         foot.addWidget(self.btn_delete)
+        foot.addWidget(self.btn_export)
         foot.addStretch(1)
         foot.addWidget(self.btn_locate)
         layout.addLayout(foot)

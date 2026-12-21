@@ -86,6 +86,20 @@ class BridgeOutline:
 
 
 @dataclass
+class DamOutline:
+    """手动点画的坝轮廓（只有一条上缘线 / 坝顶线，按断面坐标记录）。
+
+    整个上缘线以下都是坝体，没有下缘线与桥孔的概念；因此 `S_下 = 0`、
+    `S_结构 = S_上`、阻水面积比恒为 100%。几何与指标计算复用
+    `core.bridge_outline` 的上缘分析逻辑（见 `analyze_dam_outline`）。
+    """
+    name: str
+    upper: list[tuple[float, float]] = field(default_factory=list)
+    # 雍水水面比降系数 k：与桥涵同口径，范围 [1/3, 1/2]，默认 1/2。
+    backwater_ratio: float = 0.5
+
+
+@dataclass
 class Section:
     """一个断面。x/y 为平面坐标，s 为起点距，z 为高程。四者等长。
 
@@ -139,6 +153,10 @@ class Section:
     # 每个元素是一个 BridgeOutline（名称 + 上/下缘折线）；旧工程没有该字段时
     # 读成空列表，工程文件格式版本不变（新键缺省即空）。
     bridge_outlines: list[BridgeOutline] = field(default_factory=list)
+
+    # ---- 手动点画的坝轮廓（只有上缘线/坝顶线，同样不参与 H~Q 计算）----
+    # 旧工程没有该字段时读成空列表，工程文件格式版本不变。
+    dam_outlines: list[DamOutline] = field(default_factory=list)
 
     @property
     def n_points(self) -> int:

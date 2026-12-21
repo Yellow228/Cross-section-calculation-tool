@@ -53,6 +53,7 @@ class ExportOptionsDialog(QDialog):
             'range_raised': QCheckBox("设计水位加高淹没范围坐标.csv"),
             'hydro1d': QCheckBox("一维水面线要素表.csv (RASlite 推算)"),
             'hydro_range': QCheckBox("一维水面线淹没范围坐标.csv"),
+            'bridge_dam': QCheckBox("桥坝信息表.csv (桥涵与坝汇总为一张表)"),
         }
 
         # 默认只勾选用户要求的三项

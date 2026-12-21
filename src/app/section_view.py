@@ -24,13 +24,15 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton,
 
 from core.geom import section_geom, wetted_polygons
 from core.bridge_match import BRIDGE_DASHES
-from core.bridge_outline import (analyze_outline_for_section, prepare_polyline,
+from core.bridge_outline import (analyze_dam_for_section,
+                                 analyze_outline_for_section, prepare_polyline,
                                  trim_to_ground)
-from core.model import BridgeOutline, Section, SectionResult, TerrainInfo
+from core.model import (BridgeOutline, DamOutline, Section, SectionResult,
+                        TerrainInfo)
 
 from .canvas_base import (COLOR_BED, COLOR_BRIDGE, COLOR_BRIDGE_FILL,
                           COLOR_BRIDGE_LOWER, COLOR_BRIDGE_UPPER,
-                          COLOR_DESIGN, COLOR_DISASTER,
+                          COLOR_DAM_UPPER, COLOR_DESIGN, COLOR_DISASTER,
                           COLOR_PEAK, COLOR_PICK, COLOR_PLUS, COLOR_THALWEG,
                           COLOR_TURN, COLOR_WARN, COLOR_WATER, COLOR_HYDRO1D,
                           PlotPanel, place_hover_note)
@@ -65,8 +67,12 @@ class SectionView(QWidget):
     bridgeEdited = Signal(str, object, object)
     #: 桥涵操作过程中的提示 / 错误（显示到状态栏）
     bridgeNotice = Signal(str)
-    #: 桥涵模式变化：None / "draw" / "edit"
+    #: 桥涵/坝模式变化：None / "draw" / "edit"
     bridgeModeChanged = Signal(object)
+    #: 画完一座坝（只有坝顶线）：(名称, 上缘点列)
+    damCommitted = Signal(str, object)
+    #: 拖动坝顶线顶点 / 撤销 / 退出编辑剪切后：(名称, 上缘点列)
+    damEdited = Signal(str, object)
 
     #: 顶点吸附半径（屏幕像素）
     BRIDGE_SNAP_PX = 14.0
@@ -88,19 +94,22 @@ class SectionView(QWidget):
 
         # ---- 手动桥涵轮廓（画线 / 拖动顶点）----
         self._bridge_mode: str | None = None      # None / "draw" / "edit"
+        self._outline_kind: str = "bridge"        # 当前模式针对的构筑物："bridge" / "dam"
         self._bridge_name: str | None = None
         self._bridge_phase: str | None = None     # 画线阶段："lower" / "upper"
         self._bridge_lower: list[tuple[float, float]] = []
         self._bridge_upper: list[tuple[float, float]] = []
         self._bridge_active: str | None = None    # 定位/高亮的桥涵名
+        self._dam_active: str | None = None       # 定位/高亮的坝名
         self._bridge_hover: tuple[float, float] | None = None
         self._bridge_hover_vertex: tuple[str, int] | None = None
         self._bridge_drag: dict | None = None
         self._bridge_undo: list[tuple[list, list]] = []
         self._bridge_cids: list[int] = []
         self._bridge_cursor_before = None
-        # 是否显示手动桥涵轮廓（由「桥涵信息」窗口的「隐藏桥涵」开关控制）
+        # 是否显示手动桥涵 / 坝轮廓（分别由各自窗口的隐藏开关控制）
         self._bridge_visible = True
+        self._dam_visible = True
 
         # 视口保持：同一断面内的刷新（画线/拖动顶点/水位滑块/显示开关等）
         # 不自动缩放坐标轴，保持当前视口；切到别的断面才重新自动拟合。
@@ -173,21 +182,29 @@ class SectionView(QWidget):
                  info: TerrainInfo | None, chainage: float | None = None,
                  hydro1d_level: float | None = None,
                  bridge_projs: list[tuple[str, list[float], list[float]]] | None = None,
-                 bridge_visible: bool = True):
+                 bridge_visible: bool = True,
+                 dam_visible: bool = True):
         old_sec = self.sec
         self._bridge_visible = bool(bridge_visible)
-        if not self._bridge_visible and self._bridge_mode is not None:
-            self.cancel_bridge_mode(notify=False, refresh=False)
+        self._dam_visible = bool(dam_visible)
+        if self._bridge_mode is not None:
+            hidden_now = ((self._outline_kind == "bridge" and not self._bridge_visible)
+                          or (self._outline_kind == "dam" and not self._dam_visible))
+            if hidden_now:
+                self.cancel_bridge_mode(notify=False, refresh=False)
         if sec is not old_sec:
             was_draw = self._bridge_mode == "draw"
+            was_kind = self._outline_kind
             if self._bridge_mode is not None:
                 self.cancel_bridge_mode(notify=False, refresh=False)
             self._bridge_active = None
+            self._dam_active = None
             # 换断面才重新自动拟合视口；同一断面内的刷新保持视口不动
             self._view_sec = None
             self._view_limits = None
             if was_draw:
-                self.bridgeNotice.emit("切换了断面，未完成的桥涵绘制已取消。")
+                what = "坝" if was_kind == "dam" else "桥涵"
+                self.bridgeNotice.emit(f"切换了断面，未完成的{what}绘制已取消。")
         self.sec, self.res, self.info = sec, res, info
         self._chainage = chainage
         self._hydro1d_level = hydro1d_level
@@ -343,7 +360,13 @@ class SectionView(QWidget):
     # ---------------- 桥涵轮廓：画线 / 顶点编辑 ----------------
     @property
     def bridge_mode(self) -> str | None:
+        """当前轮廓模式：None / "draw" / "edit"（桥涵与坝共用同一套交互状态）。"""
         return self._bridge_mode
+
+    @property
+    def outline_kind(self) -> str:
+        """当前（或最近一次）轮廓模式的构筑物类型："bridge" / "dam"。"""
+        return self._outline_kind
 
     def begin_bridge_draw(self, name: str) -> bool:
         """进入新建桥涵画线模式：先下缘（红），再上缘（绿）。"""
@@ -360,12 +383,49 @@ class SectionView(QWidget):
             self.cancel_bridge_mode(notify=False, refresh=False)
         self.cancel_pick(notify=False)
         self._reset_toolbar()
+        self._outline_kind = "bridge"
         self._bridge_mode = "draw"
         self._bridge_name = name
         self._bridge_phase = "lower"
         self._bridge_lower = []
         self._bridge_upper = []
         self._bridge_active = name
+        self._bridge_hover = None
+        self._bridge_hover_vertex = None
+        self._bridge_drag = None
+        self._bridge_undo = []
+        self._connect_bridge_events()
+        self._bridge_cursor_before = self.plot.canvas.cursor()
+        self.plot.canvas.setCursor(Qt.CrossCursor)
+        self.lbl_bridge.setVisible(True)
+        self.btn_bridge_cancel.setVisible(True)
+        self._update_bridge_hint()
+        self.bridgeModeChanged.emit("draw")
+        self.refresh()
+        return True
+
+    def begin_dam_draw(self, name: str) -> bool:
+        """进入新建坝画线模式：只有一条坝顶线（紫色），画完即提交。"""
+        if self.sec is None or self.info is None:
+            return False
+        if not self._dam_visible:
+            self.bridgeNotice.emit(
+                "当前已隐藏坝：请先在「坝信息」窗口取消勾选「隐藏坝」。")
+            return False
+        name = (name or "").strip()
+        if not name:
+            return False
+        if self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
+        self.cancel_pick(notify=False)
+        self._reset_toolbar()
+        self._outline_kind = "dam"
+        self._bridge_mode = "draw"
+        self._bridge_name = name
+        self._bridge_phase = "upper"
+        self._bridge_lower = []
+        self._bridge_upper = []
+        self._dam_active = name
         self._bridge_hover = None
         self._bridge_hover_vertex = None
         self._bridge_drag = None
@@ -402,6 +462,7 @@ class SectionView(QWidget):
             self.cancel_bridge_mode(notify=False, refresh=False)
         self.cancel_pick(notify=False)
         self._reset_toolbar()
+        self._outline_kind = "bridge"
         self._bridge_mode = "edit"
         self._bridge_name = name
         self._bridge_phase = None
@@ -421,9 +482,56 @@ class SectionView(QWidget):
         self.refresh()
         return True
 
+    def begin_dam_edit(self, name: str) -> bool:
+        """进入现有坝的顶点编辑模式：只拖动紫色坝顶线的顶点。"""
+        if self.sec is None or self.info is None:
+            return False
+        if not self._dam_visible:
+            self.bridgeNotice.emit(
+                "当前已隐藏坝：请先在「坝信息」窗口取消勾选「隐藏坝」。")
+            return False
+        dam = next((d for d in (getattr(self.sec, "dam_outlines", None) or [])
+                    if d.name == name), None)
+        if dam is None:
+            self.bridgeNotice.emit(f"当前断面上找不到坝「{name}」。")
+            return False
+        up, e = prepare_polyline(dam.upper)
+        if e:
+            self.bridgeNotice.emit("该坝轮廓数据无效，无法进入顶点编辑。")
+            return False
+        if self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
+        self.cancel_pick(notify=False)
+        self._reset_toolbar()
+        self._outline_kind = "dam"
+        self._bridge_mode = "edit"
+        self._bridge_name = name
+        self._bridge_phase = None
+        self._bridge_lower = []
+        self._bridge_upper = [tuple(p) for p in up]
+        self._dam_active = name
+        self._bridge_hover = None
+        self._bridge_hover_vertex = None
+        self._bridge_drag = None
+        self._bridge_undo = []
+        self._connect_bridge_events()
+        self._bridge_cursor_before = self.plot.canvas.cursor()
+        self.lbl_bridge.setVisible(True)
+        self.btn_bridge_cancel.setVisible(True)
+        self._update_bridge_hint()
+        self.bridgeModeChanged.emit("edit")
+        self.refresh()
+        return True
+
     def set_active_bridge(self, name: str | None):
         """高亮定位某个桥涵（仅显示效果）。"""
         self._bridge_active = name
+        if self.sec is not None:
+            self.refresh()
+
+    def set_active_dam(self, name: str | None):
+        """高亮定位某座坝（仅显示效果）。"""
+        self._dam_active = name
         if self.sec is not None:
             self.refresh()
 
@@ -444,7 +552,8 @@ class SectionView(QWidget):
         self._bridge_undo = []
         self.bridgeModeChanged.emit(None)
         if notify and was_draw:
-            self.bridgeNotice.emit("已取消桥涵绘制。")
+            what = "坝" if self._outline_kind == "dam" else "桥涵"
+            self.bridgeNotice.emit(f"已取消{what}绘制。")
         if refresh and self.sec is not None:
             self.refresh()
 
@@ -477,7 +586,10 @@ class SectionView(QWidget):
     def _update_bridge_hint(self):
         if self._bridge_mode == "draw":
             name = self._bridge_name
-            if self._bridge_phase == "lower":
+            if self._outline_kind == "dam":
+                txt = (f"新建坝「{name}」：正在绘制坝顶线（紫色）——左键逐点添加；"
+                       f"右键 / Enter 完成并保存；Ctrl+Z 撤销上一点；Esc 取消。")
+            elif self._bridge_phase == "lower":
                 txt = (f"新建桥涵「{name}」：正在绘制下缘线（红色）——左键逐点添加；"
                        f"右键 / Enter 完成下缘；Ctrl+Z 撤销上一点；Esc 取消整个桥涵。")
             else:
@@ -486,9 +598,14 @@ class SectionView(QWidget):
                        f"Ctrl+Z 撤销上一点；Esc 取消。")
             self.btn_bridge_cancel.setText("取消 (Esc)")
         elif self._bridge_mode == "edit":
-            txt = (f"编辑桥涵「{self._bridge_name}」：按住拖动红色/绿色线的顶点微调"
-                   f"（可拖成竖直段/回折，支持桥墩竖直侧壁）；Ctrl+Z 撤销；"
-                   f"右键 / Enter / Esc 结束编辑。")
+            if self._outline_kind == "dam":
+                txt = (f"编辑坝「{self._bridge_name}」：按住拖动紫色坝顶线的顶点微调"
+                       f"（可拖成竖直段/回折）；Ctrl+Z 撤销；"
+                       f"右键 / Enter / Esc 结束编辑。")
+            else:
+                txt = (f"编辑桥涵「{self._bridge_name}」：按住拖动红色/绿色线的顶点微调"
+                       f"（可拖成竖直段/回折，支持桥墩竖直侧壁）；Ctrl+Z 撤销；"
+                       f"右键 / Enter / Esc 结束编辑。")
             self.btn_bridge_cancel.setText("结束编辑 (Esc)")
         else:
             return
@@ -497,8 +614,9 @@ class SectionView(QWidget):
     def _on_bridge_cancel_button(self):
         if self._bridge_mode == "draw":
             name = self._bridge_name
+            what = "坝" if self._outline_kind == "dam" else "桥涵"
             self.cancel_bridge_mode(notify=False)
-            self.bridgeNotice.emit(f"已取消新建桥涵「{name}」（未保存）。")
+            self.bridgeNotice.emit(f"已取消新建{what}「{name}」（未保存）。")
         elif self._bridge_mode == "edit":
             self._end_bridge_edit()
 
@@ -506,12 +624,14 @@ class SectionView(QWidget):
         self.finish_bridge_edit()
 
     def finish_bridge_edit(self):
-        """退出顶点编辑：按地面线剪掉上下缘线两端埋入段（变化则写回模型）。
+        """退出顶点编辑：按地面线剪掉轮廓两端埋入段（变化则写回模型）。
 
-        编辑拖动过程中不剪；退出时统一剪一次。剪完不足 2 点时保留原样并提示。
+        桥涵剪上下缘线，坝只剪上缘线（坝顶线）。编辑拖动过程中不剪；
+        退出时统一剪一次。剪完不足 2 点时保留原样并提示。
         """
         if self._bridge_mode != "edit":
             return
+        kind = self._outline_kind
         name = self._bridge_name
         lower = [tuple(p) for p in self._bridge_lower]
         upper = [tuple(p) for p in self._bridge_upper]
@@ -519,12 +639,13 @@ class SectionView(QWidget):
         warns: list[str] = []
         sec = self.sec
         if sec is not None:
-            lt, ch, w = trim_to_ground(lower, sec.s, sec.z)
-            if w:
-                warns.append(f"下缘线：{w}")
-            elif ch:
-                lower = list(lt)
-                changed = True
+            if kind == "bridge":
+                lt, ch, w = trim_to_ground(lower, sec.s, sec.z)
+                if w:
+                    warns.append(f"下缘线：{w}")
+                elif ch:
+                    lower = list(lt)
+                    changed = True
             ut, ch2, w2 = trim_to_ground(upper, sec.s, sec.z)
             if w2:
                 warns.append(f"上缘线：{w2}")
@@ -532,11 +653,18 @@ class SectionView(QWidget):
                 upper = list(ut)
                 changed = True
         self.cancel_bridge_mode(notify=False, refresh=False)
-        if changed:
-            self.bridgeEdited.emit(name, lower, upper)
+        if kind == "dam":
+            if changed:
+                self.damEdited.emit(name, upper)
+            else:
+                self.refresh()
+            msg = f"已结束坝「{name}」的顶点编辑。"
         else:
-            self.refresh()
-        msg = f"已结束桥涵「{name}」的顶点编辑。"
+            if changed:
+                self.bridgeEdited.emit(name, lower, upper)
+            else:
+                self.refresh()
+            msg = f"已结束桥涵「{name}」的顶点编辑。"
         if changed:
             msg += " 已按地面线剪掉两端埋入部分。"
         if warns:
@@ -565,10 +693,26 @@ class SectionView(QWidget):
             return
         phase = self._bridge_phase
         pts = self._bridge_lower if phase == "lower" else self._bridge_upper
-        label = "下缘" if phase == "lower" else "上缘"
+        if self._outline_kind == "dam":
+            label = "坝顶"
+        else:
+            label = "下缘" if phase == "lower" else "上缘"
         cleaned, err = prepare_polyline(pts)
         if err:
             self.bridgeNotice.emit(f"{label}线无效：{err}。请继续添加点，或用 Ctrl+Z 撤销。")
+            return
+        if self._outline_kind == "dam":
+            # 坝只有一条坝顶线：完成后立即剪切两端并提交
+            self._bridge_upper = cleaned
+            name = self._bridge_name
+            upper = [tuple(p) for p in cleaned]
+            sec = self.sec
+            if sec is not None:
+                ut, ch, _w = trim_to_ground(upper, sec.s, sec.z)
+                if not _w and ch:
+                    upper = list(ut)
+            self.cancel_bridge_mode(notify=False, refresh=False)
+            self.damCommitted.emit(name, upper)
             return
         if phase == "lower":
             self._bridge_lower = cleaned
@@ -597,6 +741,13 @@ class SectionView(QWidget):
     def _bridge_undo_step(self):
         if self._bridge_mode == "draw":
             phase = self._bridge_phase
+            if self._outline_kind == "dam":
+                if self._bridge_upper:
+                    self._bridge_upper.pop()
+                    self.refresh()
+                else:
+                    self.bridgeNotice.emit("没有可撤销的点。")
+                return
             if phase == "upper":
                 if self._bridge_upper:
                     self._bridge_upper.pop()
@@ -624,8 +775,12 @@ class SectionView(QWidget):
             self._bridge_upper = [tuple(p) for p in up]
             self._bridge_drag = None
             self._bridge_hover_vertex = None
-            self.bridgeEdited.emit(self._bridge_name, list(self._bridge_lower),
-                                   list(self._bridge_upper))
+            if self._outline_kind == "dam":
+                self.damEdited.emit(self._bridge_name,
+                                    list(self._bridge_upper))
+            else:
+                self.bridgeEdited.emit(self._bridge_name, list(self._bridge_lower),
+                                       list(self._bridge_upper))
             self.refresh()
 
     def _on_bridge_press(self, event):
@@ -719,9 +874,13 @@ class SectionView(QWidget):
         d = self._bridge_drag
         self._bridge_drag = None
         if d["moved"]:
-            self.bridgeEdited.emit(self._bridge_name,
-                                   list(self._bridge_lower),
-                                   list(self._bridge_upper))
+            if self._outline_kind == "dam":
+                self.damEdited.emit(self._bridge_name,
+                                    list(self._bridge_upper))
+            else:
+                self.bridgeEdited.emit(self._bridge_name,
+                                       list(self._bridge_lower),
+                                       list(self._bridge_upper))
         self.refresh()
 
     def _nearest_bridge_vertex(self, event) -> tuple[str, int] | None:
@@ -729,8 +888,9 @@ class SectionView(QWidget):
             return None
         best: tuple[str, int] | None = None
         best_d = self.BRIDGE_SNAP_PX
-        for which, pts in (("lower", self._bridge_lower),
-                           ("upper", self._bridge_upper)):
+        pairs = (("upper", self._bridge_upper),) if self._outline_kind == "dam" \
+            else (("lower", self._bridge_lower), ("upper", self._bridge_upper))
+        for which, pts in pairs:
             if not pts:
                 continue
             arr = np.asarray(pts, dtype=float)
@@ -751,7 +911,9 @@ class SectionView(QWidget):
         画线/编辑中的桥涵用视图里的工作副本覆盖模型值。
         """
         outlines = list(getattr(self.sec, "bridge_outlines", None) or [])
-        mode_name = self._bridge_name if self._bridge_mode is not None else None
+        mode_name = (self._bridge_name
+                     if (self._bridge_mode is not None
+                         and self._outline_kind == "bridge") else None)
         items = []
         replaced = False
         for b in outlines:
@@ -809,7 +971,8 @@ class SectionView(QWidget):
                     antialiased=True)
                 ax.add_collection(coll)
 
-            if self._bridge_mode is not None and bname == self._bridge_name:
+            if (self._bridge_mode is not None and self._outline_kind == "bridge"
+                    and bname == self._bridge_name):
                 for pts, color in ((lower, COLOR_BRIDGE_LOWER),
                                    (upper, COLOR_BRIDGE_UPPER)):
                     if pts:
@@ -835,7 +998,8 @@ class SectionView(QWidget):
                                 ms=9, color=c, mec="white", mew=1.6, zorder=5.2)
 
         # 画线中的橡皮筋预览
-        if self._bridge_mode == "draw" and self._bridge_hover is not None:
+        if (self._bridge_mode == "draw" and self._outline_kind == "bridge"
+                and self._bridge_hover is not None):
             phase = self._bridge_phase
             pts = self._bridge_lower if phase == "lower" else self._bridge_upper
             color = (COLOR_BRIDGE_LOWER if phase == "lower"
@@ -855,7 +1019,8 @@ class SectionView(QWidget):
             return out
         for bname, lower, upper, _active in self._bridge_display_items():
             if len(lower) < 2 or len(upper) < 2:
-                if self._bridge_mode == "draw" and bname == self._bridge_name:
+                if (self._bridge_mode == "draw" and self._outline_kind == "bridge"
+                        and bname == self._bridge_name):
                     out.append(f"桥涵「{bname}」：绘制中…")
                 continue
             r = self._analyze_display_item(bname, lower, upper)
@@ -868,7 +1033,114 @@ class SectionView(QWidget):
                 out.append(f"  [告警] {w}")
         return out
 
-    # ---------------- 水位 ----------------
+    # ---------------- 坝轮廓（只有一条坝顶线）----------------
+    def _dam_display_items(self):
+        """当前要画的坝：[(名称, 坝顶线点列, 是否高亮)]。
+
+        画线/编辑中的坝用视图里的工作副本（`_bridge_upper`）覆盖模型值。
+        """
+        dams = list(getattr(self.sec, "dam_outlines", None) or [])
+        mode_name = (self._bridge_name
+                     if (self._bridge_mode is not None
+                         and self._outline_kind == "dam") else None)
+        items = []
+        replaced = False
+        for d in dams:
+            if mode_name is not None and d.name == mode_name:
+                items.append((d.name, list(self._bridge_upper), True))
+                replaced = True
+            else:
+                items.append((d.name, [tuple(p) for p in d.upper],
+                              d.name == self._dam_active))
+        if mode_name is not None and not replaced:
+            items.append((mode_name, list(self._bridge_upper), True))
+        return items
+
+    def _analyze_dam_display_item(self, name, upper):
+        """按当前显示用点列计算坝结果；不完整返回 None。"""
+        if self.sec is None or len(upper) < 2:
+            return None
+        d = DamOutline(name=name, upper=upper)
+        src = next((x for x in (getattr(self.sec, "dam_outlines", None) or [])
+                    if x.name == name), None)
+        if src is not None:
+            d.backwater_ratio = src.backwater_ratio
+        return analyze_dam_for_section(self.sec, d)
+
+    def _draw_dam_outlines(self, ax):
+        if self.sec is None or not self._dam_visible:
+            return
+        for dname, upper, active in self._dam_display_items():
+            lw = 2.4 if active else 2.0
+            if len(upper) >= 2:
+                ax.plot([p[0] for p in upper], [p[1] for p in upper],
+                        color=COLOR_DAM_UPPER, lw=lw, ls="-", zorder=4.6,
+                        label=f"{dname} 坝顶线")
+            elif len(upper) == 1:
+                ax.plot([upper[0][0]], [upper[0][1]], ls="none", marker="o",
+                        ms=4.8, color=COLOR_DAM_UPPER, zorder=4.7)
+
+            # 坝体（上缘线以下、地面以上）灰色半透明阴影
+            res = self._analyze_dam_display_item(dname, upper)
+            if res is not None and res.structure_polygons:
+                coll = PolyCollection(
+                    res.structure_polygons, facecolors=COLOR_BRIDGE_FILL,
+                    edgecolors="none", alpha=0.30, zorder=2.8,
+                    antialiased=True)
+                ax.add_collection(coll)
+
+            if (self._bridge_mode is not None and self._outline_kind == "dam"
+                    and dname == self._bridge_name):
+                if upper:
+                    ax.plot([p[0] for p in upper], [p[1] for p in upper],
+                            ls="none", marker="o", ms=5.0, mfc="white",
+                            mec=COLOR_DAM_UPPER, mew=1.4, zorder=4.8)
+                if self._bridge_drag is not None:
+                    vi = self._bridge_drag.get("idx")
+                    if upper and 0 <= vi < len(upper):
+                        ax.plot([upper[vi][0]], [upper[vi][1]], marker="o",
+                                ms=9, color=COLOR_DAM_UPPER, mec="white",
+                                mew=1.6, zorder=5.2)
+                elif self._bridge_hover_vertex is not None:
+                    hv = self._bridge_hover_vertex
+                    if 0 <= hv[1] < len(upper):
+                        ax.plot([upper[hv[1]][0]], [upper[hv[1]][1]],
+                                marker="o", ms=9, color=COLOR_DAM_UPPER,
+                                mec="white", mew=1.6, zorder=5.2)
+
+        # 画线中的橡皮筋预览（紫色）
+        if (self._bridge_mode == "draw" and self._outline_kind == "dam"
+                and self._bridge_hover is not None):
+            if self._bridge_upper:
+                last = self._bridge_upper[-1]
+                ax.plot([last[0], self._bridge_hover[0]],
+                        [last[1], self._bridge_hover[1]],
+                        color=COLOR_DAM_UPPER, lw=1.2, ls="--", alpha=0.85,
+                        zorder=4.55)
+            ax.plot([self._bridge_hover[0]], [self._bridge_hover[1]],
+                    marker="+", ms=8, color=COLOR_DAM_UPPER, mew=1.2,
+                    zorder=4.9)
+
+    def _dam_info_lines(self) -> list[str]:
+        """信息框里的坝面积行（含当前画线中的工作副本）。"""
+        out: list[str] = []
+        if self.sec is None or not self._dam_visible:
+            return out
+        for dname, upper, _active in self._dam_display_items():
+            if len(upper) < 2:
+                if (self._bridge_mode == "draw" and self._outline_kind == "dam"
+                        and dname == self._bridge_name):
+                    out.append(f"坝「{dname}」：绘制中…")
+                continue
+            r = self._analyze_dam_display_item(dname, upper)
+            if r is None:
+                continue
+            out.append(
+                f"坝「{dname}」：S上={r.s_upper:.2f}  "
+                f"S结构={r.s_structure:.2f} m²")
+            for w in r.warnings:
+                out.append(f"  [告警] {w}")
+        return out
     def _reset_level(self, on: bool):
         if not on or self.res is None or self.info is None:
             return
@@ -948,6 +1220,8 @@ class SectionView(QWidget):
 
         # 手动点画的桥涵轮廓：下缘红、上缘绿，均为实线。
         self._draw_bridge_outlines(ax)
+        # 手动点画的坝：仅一条紫色坝顶线，坝体加灰色半透明阴影。
+        self._draw_dam_outlines(ax)
 
         # 水面填充：用真正的插值交点围出过水区域。
         # 曾用 fill_between(s, minimum(z,H), H, where=z<=H)——minimum 会把岸上地形
@@ -984,7 +1258,7 @@ class SectionView(QWidget):
                f"过水面积 A={A:.2f} m²\n"
                f"湿周 P={P:.2f} m\n"
                f"顶宽 B={B:.2f} m")
-        bridge_lines = self._bridge_info_lines()
+        bridge_lines = self._bridge_info_lines() + self._dam_info_lines()
         if bridge_lines:
             txt += "\n" + "\n".join(bridge_lines)
 
