@@ -28,6 +28,10 @@ from core.reader import (_dedupe_names, blocks_to_sections, classify,
                          detect_xy_order, split_blocks)
 from core.spatial import assign_by_intersection, find_intersection, segment_intersection
 from core import edit, exporter, params, project_io, slope, version
+from core import bridge_outline as bridge_mod
+from core.bridge_outline import (analyze_bridge_outline, line_bridge_names,
+                                 prepare_polyline, suggest_name, validate_name)
+from core.model import BridgeOutline
 
 TOL = 1e-9
 
@@ -878,6 +882,135 @@ class TestShowLegendSetting(unittest.TestCase):
         data["config"].pop("show_legend", None)
         _p, cfg3, _m = project_io.dict_to_project(data)
         self.assertTrue(cfg3.show_legend)
+
+
+class TestBridgeMetrics(unittest.TestCase):
+    """桥涵附加指标：沟宽/沟深/断面面积/雍水比降/长度/阻水面积比/库容。"""
+
+    def test_single_span_metrics(self):
+        ground_s = [0.0, 10.0]
+        ground_z = [0.0, 0.0]
+        outline = BridgeOutline("B", [(2, 3), (8, 3)], [(1, 5), (9, 5)])
+        r = analyze_bridge_outline(ground_s, ground_z, outline,
+                                   slope=0.01, thalweg_s=5.0, thalweg_z=0.0)
+        self.assertAlmostEqual(r.trench_width, 6.0, places=9)
+        self.assertAlmostEqual(r.trench_depth, 5.0, places=9)
+        self.assertAlmostEqual(r.section_area, r.s_upper, places=9)
+        self.assertAlmostEqual(r.section_area, 40.0, places=9)
+        self.assertAlmostEqual(r.slope_j, 0.01, places=12)
+        self.assertAlmostEqual(r.backwater_ratio, 0.5, places=12)
+        self.assertAlmostEqual(r.backwater_slope, 0.005, places=12)
+        expected_l = 5.0 / 0.005 * math.sqrt(1.0 + 0.005 ** 2)
+        self.assertAlmostEqual(r.backwater_length, expected_l, places=6)
+        self.assertAlmostEqual(r.blockage_ratio, 22.0 / 40.0, places=9)
+        self.assertAlmostEqual(r.storage, 40.0 * expected_l / 3.0 / 10000.0,
+                               places=9)
+
+    def test_multi_span_width_includes_pier_and_ratio_clamped(self):
+        lower = [(1, -1), (1, 4), (3, 4), (3, 0), (4, 0), (4, 4),
+                 (6, 4), (6, -1)]
+        outline = BridgeOutline("B", lower, [(0, 6), (12, 6)],
+                                backwater_ratio=0.2)
+        r = analyze_bridge_outline([0.0, 12.0], [0.0, 0.0], outline,
+                                   slope=0.02, thalweg_s=2.0, thalweg_z=0.0)
+        # 最右孔右边界 6 - 最左孔左边界 1 = 5（含墩宽 1）
+        self.assertAlmostEqual(r.trench_width, 5.0, places=9)
+        self.assertAlmostEqual(r.trench_depth, 6.0, places=9)
+        self.assertAlmostEqual(r.backwater_ratio, 1.0 / 3.0, places=12)
+        self.assertAlmostEqual(r.backwater_slope, 0.02 / 3.0, places=12)
+        self.assertAlmostEqual(r.blockage_ratio, 56.0 / 72.0, places=9)
+        self.assertGreater(r.storage, 0.0)
+        # 超上限 / 非法值夹取到 [1/3, 1/2]
+        self.assertAlmostEqual(bridge_mod.clamp_backwater_ratio(0.9), 0.5)
+        self.assertAlmostEqual(bridge_mod.clamp_backwater_ratio(0.1), 1.0 / 3.0)
+        self.assertAlmostEqual(
+            bridge_mod.clamp_backwater_ratio(float("nan")), 0.5)
+        self.assertAlmostEqual(bridge_mod.clamp_backwater_ratio("bad"), 0.5)
+
+    def test_trench_depth_takes_highest_upper_at_thalweg(self):
+        """深泓点 s 处上缘线有多个高度（非单调/回折）时取最高点。"""
+        upper = [(0, 4), (8, 4), (8, 6), (4, 6)]
+        outline = BridgeOutline("U", [(2, 3), (8, 3)], upper)
+        r = analyze_bridge_outline([0.0, 10.0], [0.0, 0.0], outline,
+                                   slope=0.01, thalweg_s=4.0, thalweg_z=0.0)
+        self.assertAlmostEqual(r.trench_depth, 6.0, places=9)
+
+    def test_manual_thalweg_and_missing_slope(self):
+        sec = Section(name="S1",
+                      x=[float(i) for i in range(11)], y=[0.0] * 11,
+                      s=[float(i) for i in range(11)],
+                      z=[5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5],
+                      params=SectionParams(name="S1", slope=0.005,
+                                           roughness=0.03, design_q=10.0))
+        sec.thalweg_manual = 2          # s=2, z=3（生效深泓点优先手动）
+        sec.bridge_outlines = [BridgeOutline("B", [(2, 3), (8, 3)],
+                                             [(1, 6), (9, 6)])]
+        r = bridge_mod.analyze_outline_for_section(sec, sec.bridge_outlines[0])
+        self.assertAlmostEqual(r.trench_depth, 3.0, places=9)
+        self.assertAlmostEqual(r.trench_width, 6.0, places=9)
+        self.assertAlmostEqual(r.slope_j, 0.005, places=12)
+        self.assertAlmostEqual(r.backwater_length,
+                               3.0 / 0.0025 * math.sqrt(1 + 0.0025 ** 2),
+                               places=4)
+        # 比降缺失/非正：雍水比降/长度/库容为 NaN 并告警；比降无关项照算
+        sec.params.slope = float("nan")
+        r2 = bridge_mod.analyze_outline_for_section(sec, sec.bridge_outlines[0])
+        self.assertTrue(math.isnan(r2.backwater_slope))
+        self.assertTrue(math.isnan(r2.backwater_length))
+        self.assertTrue(math.isnan(r2.storage))
+        self.assertAlmostEqual(r2.blockage_ratio, r.blockage_ratio, places=9)
+        self.assertTrue(any("断面比降" in w for w in r2.warnings))
+
+    def test_thalweg_outside_upper_range(self):
+        outline = BridgeOutline("B", [(2, 3), (8, 3)], [(3, 5), (7, 5)])
+        r = analyze_bridge_outline([0.0, 10.0], [0.0, 0.0], outline,
+                                   slope=0.01, thalweg_s=1.0, thalweg_z=0.0)
+        self.assertTrue(math.isnan(r.trench_depth))
+        self.assertTrue(math.isnan(r.backwater_length))
+        self.assertTrue(math.isnan(r.storage))
+        self.assertAlmostEqual(r.trench_width, 6.0, places=9)
+        self.assertTrue(any("深泓点不在上缘线" in w for w in r.warnings))
+
+    def test_ratio_project_roundtrip_and_old_default(self):
+        sec = make_compound_section()
+        sec.bridge_outlines = [BridgeOutline(
+            "B", [(25, 98), (35, 98)], [(24, 100), (36, 100)],
+            backwater_ratio=0.4)]
+        proj = Project(profile_lines=[ProfileLine("L", sections=[sec])])
+        data = project_io.project_to_dict(proj, Config())
+        self.assertAlmostEqual(
+            data["profile_lines"][0]["sections"][0]["bridge_outlines"][0]
+            ["backwater_ratio"], 0.4)
+        proj2, _c, _m = project_io.dict_to_project(data)
+        self.assertAlmostEqual(
+            proj2.profile_lines[0].sections[0].bridge_outlines[0]
+            .backwater_ratio, 0.4)
+        # 旧工程缺 backwater_ratio -> 默认 0.5
+        for sd in data["profile_lines"][0]["sections"]:
+            for bo in sd.get("bridge_outlines", []):
+                bo.pop("backwater_ratio", None)
+        proj3, _c3, _m3 = project_io.dict_to_project(data)
+        self.assertAlmostEqual(
+            proj3.profile_lines[0].sections[0].bridge_outlines[0]
+            .backwater_ratio, 0.5)
+
+
+class TestShowBridgeOutlinesSetting(unittest.TestCase):
+    """隐藏桥涵开关：Config 默认显示、随工程保存/还原；旧工程缺键按默认显示。"""
+
+    def test_default_and_roundtrip(self):
+        cfg = Config()
+        self.assertTrue(cfg.show_bridge_outlines)
+        cfg.show_bridge_outlines = False
+        proj = Project(profile_lines=[ProfileLine(name="L", sections=[])])
+        data = project_io.project_to_dict(proj, cfg)
+        self.assertFalse(data["config"]["show_bridge_outlines"])
+        _p, cfg2, _m = project_io.dict_to_project(data)
+        self.assertFalse(cfg2.show_bridge_outlines)
+        # 旧工程没有该键 -> 走默认（显示）
+        data["config"].pop("show_bridge_outlines", None)
+        _p, cfg3, _m = project_io.dict_to_project(data)
+        self.assertTrue(cfg3.show_bridge_outlines)
 
 
 class TestExporter(unittest.TestCase):
@@ -3306,6 +3439,329 @@ class TestSectionEdit(unittest.TestCase):
         self.assertFalse(edit.recompute_xy(sec))
         self.assertEqual(sec.x, ox)
         self.assertEqual(sec.y, oy)
+
+
+class TestBridgeOutline(unittest.TestCase):
+    """手动桥涵轮廓：求交、分孔、面积、名称校验与工程读写。"""
+
+    def test_multi_span_two_openings(self):
+        """平地上两个"拱"、中间下探到地面以下 -> 识别为 2 孔，墩位不计入 S_下。"""
+        ground_s = [0.0, 6.0]
+        ground_z = [0.0, 0.0]
+        lower = [(0, -1), (1, 1), (2, 1), (3, -1), (4, 1), (5, 1), (6, -1)]
+        upper = [(0, 2), (6, 2)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("桥涵1", lower, upper))
+        self.assertEqual(r.span_count, 2)
+        self.assertAlmostEqual(r.s_lower, 3.0, places=9)   # 两孔各 1.5
+        self.assertAlmostEqual(r.s_upper, 12.0, places=9)  # 无交点 -> 竖直闭合
+        self.assertAlmostEqual(r.s_structure, 9.0, places=9)
+        widths = [round(reg.width, 6) for reg in r.lower.regions]
+        self.assertEqual(widths, [2.0, 2.0])
+        for reg in r.lower.regions:
+            self.assertAlmostEqual(reg.area, 1.5, places=9)
+            self.assertAlmostEqual(reg.max_clearance, 1.0, places=9)
+            self.assertFalse(reg.closed_left or reg.closed_right)
+        # 上缘整段高于地面且与地面无交点 -> 按重叠范围竖直闭合并告警
+        self.assertTrue(any("竖直闭合" in w for w in r.warnings))
+        self.assertEqual(len(r.lower.intersections), 4)
+        self.assertEqual(r.lower.intersections[0][0], 0.5)
+        self.assertEqual(r.lower.intersections[-1][0], 5.5)
+
+    def test_channel_with_buried_ends(self):
+        """端点埋在岸坡土里（低于地面）：边界取与地面线的交点（截图为同一形态）。"""
+        gs = [0, 3, 4, 6, 7, 10]
+        gz = [10, 10, 2, 2, 10, 10]
+        lower = [(3.1, 5.0), (3.5, 8.5), (6.5, 8.5), (6.9, 5.0)]
+        upper = [(3.0, 9.0), (7.0, 9.0)]
+        r = analyze_bridge_outline(gs, gz, BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 1)
+        self.assertAlmostEqual(r.s_upper, 20.125, places=9)
+        self.assertEqual(r.warnings, [])
+        self.assertAlmostEqual(r.upper.regions[0].left[0], 3.125, places=9)
+        self.assertAlmostEqual(r.upper.regions[0].right[0], 6.875, places=9)
+        self.assertAlmostEqual(r.s_structure, r.s_upper - r.s_lower, places=9)
+        # 交点落在陡壁上，在高程 7.194 附近，而不是画的端点高程 5.0
+        self.assertAlmostEqual(r.lower.regions[0].left[0], 3.3507462686567164,
+                               places=6)
+        self.assertAlmostEqual(r.lower.regions[0].left[1], 7.1940298507462686,
+                               places=6)
+
+    def test_vertical_closure_when_no_intersection(self):
+        ground_s = [0.0, 10.0]
+        ground_z = [0.0, 0.0]
+        lower = [(2, 3), (8, 3)]
+        upper = [(1, 5), (9, 5)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertAlmostEqual(r.s_upper, 40.0, places=9)
+        self.assertAlmostEqual(r.s_lower, 18.0, places=9)
+        self.assertAlmostEqual(r.s_structure, 22.0, places=9)
+        self.assertTrue(r.lower.regions[0].closed_left)
+        self.assertTrue(r.lower.regions[0].closed_right)
+        self.assertTrue(any("上缘线" in w and "竖直闭合" in w for w in r.warnings))
+        self.assertTrue(any("下缘线" in w and "竖直闭合" in w for w in r.warnings))
+
+    def test_lower_dip_below_ground_ignored(self):
+        """下缘下探到地面以下的区段不计入孔（只算地面以上区间）。"""
+        ground_s = [0.0, 6.0]
+        ground_z = [0.0, 0.0]
+        lower = [(0, 1), (2, 1), (2.5, -1), (3, 1), (4, 1)]
+        upper = [(0, 2), (4, 2)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 2)
+        # 左孔 [0, 2.25]：0~2 高 1，2~2.25 由 1 降到 0 -> 2.125
+        # 右孔 [2.75, 4]：2.75~3 由 0 升到 1、3~4 高 1 -> 1.125
+        self.assertAlmostEqual(r.lower.regions[0].area, 2.125, places=9)
+        self.assertAlmostEqual(r.lower.regions[1].area, 1.125, places=9)
+
+    def test_lower_above_upper_warns_and_not_counted(self):
+        ground_s = [0.0, 10.0]
+        ground_z = [0.0, 0.0]
+        lower = [(1, 5), (9, 5)]
+        upper = [(1, 3), (9, 3)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertAlmostEqual(r.s_upper, 24.0, places=9)
+        self.assertAlmostEqual(r.s_lower, 40.0, places=9)
+        self.assertAlmostEqual(r.s_structure, 0.0, places=9)
+        self.assertTrue(any("下缘线高于上缘线" in w for w in r.warnings))
+
+    def test_below_ground_entirely(self):
+        """边线全在地面以下 -> 无孔、面积 0，并告警。"""
+        r = analyze_bridge_outline([0, 10], [5, 5],
+                                   BridgeOutline("B", [(2, 1), (8, 1)],
+                                                 [(1, 2), (9, 2)]))
+        self.assertEqual(r.span_count, 0)
+        self.assertAlmostEqual(r.s_upper, 0.0, places=9)
+        self.assertAlmostEqual(r.s_lower, 0.0, places=9)
+        self.assertTrue(any("未高于地面线" in w for w in r.warnings))
+
+    def test_prepare_polyline_allows_vertical_and_backtrack(self):
+        """支持非单调折线：竖直段（桥台竖墙/桥墩侧壁）与回折都允许。"""
+        pts, err = prepare_polyline([(1, 2), (1, 5)])
+        self.assertIsNone(err)
+        self.assertEqual(pts, [(1.0, 2.0), (1.0, 5.0)])
+        pts, err = prepare_polyline([(0, 0), (2, 2), (1, 1)])
+        self.assertIsNone(err)
+        self.assertEqual(pts, [(0.0, 0.0), (2.0, 2.0), (1.0, 1.0)])
+        # 连续重复点被丢弃，不足 2 点才报错
+        pts, err = prepare_polyline([(1, 1), (1, 1), (2, 2)])
+        self.assertIsNone(err)
+        self.assertEqual(pts, [(1.0, 1.0), (2.0, 2.0)])
+        _pts, err = prepare_polyline([(1, 1), (1, 1)])
+        self.assertIsNotNone(err)
+
+    def test_vertical_pier_multi_span(self):
+        """竖直墩壁（同一 s 多个 z）的多跨下缘线：识别为多孔、墩身留在结构面积。"""
+        ground_s = [0.0, 12.0]
+        ground_z = [0.0, 0.0]
+        # 左端竖墙入土 -> 孔1 满高 4；墩位 [3,4] 竖直下探到地面；孔2；右端竖墙入土
+        lower = [(1, -1), (1, 4), (3, 4), (3, 0), (4, 0), (4, 4),
+                 (6, 4), (6, -1)]
+        upper = [(0, 6), (12, 6)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 2)
+        self.assertAlmostEqual(r.s_lower, 16.0, places=9)   # 两孔各 2×4
+        self.assertAlmostEqual(r.s_upper, 72.0, places=9)
+        self.assertAlmostEqual(r.s_structure, 56.0, places=9)
+        self.assertEqual([round(x.width, 6) for x in r.lower.regions],
+                         [2.0, 2.0])
+        for reg in r.lower.regions:
+            self.assertAlmostEqual(reg.area, 8.0, places=9)
+            self.assertAlmostEqual(reg.max_clearance, 4.0, places=9)
+            self.assertFalse(reg.closed_left or reg.closed_right)
+        self.assertFalse(any("墩底悬空" in w for w in r.warnings))
+
+    def test_vertical_walls_three_spans_like_screenshot(self):
+        """竖直侧壁的多孔轮廓（与截图中墩壁竖直的画法一致）。"""
+        ground_s = [0.0, 20.0]
+        ground_z = [0.0, 0.0]
+        lower = [(2, -1), (2, 4), (4, 4), (4, 0), (5, 0), (5, 4),
+                 (7, 4), (7, 0), (8, 0), (8, 4), (10, 4), (10, -1)]
+        upper = [(1.5, 6), (10.5, 6)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 3)
+        self.assertAlmostEqual(r.s_lower, 24.0, places=9)
+        self.assertAlmostEqual(r.s_upper, 54.0, places=9)
+        self.assertAlmostEqual(r.s_structure, 30.0, places=9)
+        self.assertEqual([round(x.width, 6) for x in r.lower.regions],
+                         [2.0, 2.0, 2.0])
+
+    def test_non_monotonic_backtracking_lower(self):
+        """下缘线回折（同一段 s 被来回覆盖）按奇偶规则只算一次。"""
+        ground_s = [0.0, 10.0]
+        ground_z = [0.0, 0.0]
+        lower = [(1, 2), (8, 2), (8, 1), (2, 1)]   # 末段从右往左回折
+        upper = [(0, 3), (10, 3)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 1)
+        # 区域：s∈[1,2] 高 2 -> 2；s∈[2,8] 高 1 -> 6；合计 8
+        self.assertAlmostEqual(r.s_lower, 8.0, places=9)
+        self.assertAlmostEqual(r.s_upper, 30.0, places=9)
+        self.assertAlmostEqual(r.s_structure, 22.0, places=9)
+
+    def test_self_intersection_warns_and_even_odd(self):
+        """自相交折线允许计算并告警；重叠区域按奇偶规则只算一次。"""
+        ground_s = [0.0, 10.0]
+        ground_z = [0.0, 0.0]
+        lower = [(1, 1), (5, 3), (5, 1), (1, 3)]   # 蝴蝶结形，两段交叉
+        upper = [(0, 4), (10, 4)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertAlmostEqual(r.s_lower, 4.0, places=9)   # 两个三角形各 2
+        self.assertTrue(any("自相交" in w for w in r.warnings))
+
+    def test_floating_pier_dip_warns_and_merges(self):
+        """墩底没触地（悬空）：相邻孔连通成一个孔，并告警。"""
+        ground_s = [0.0, 12.0]
+        ground_z = [0.0, 0.0]
+        lower = [(1, -1), (1, 4), (3, 4), (3.5, 0.5), (4, 4),
+                 (6, 4), (6, -1)]
+        upper = [(0, 6), (12, 6)]
+        r = analyze_bridge_outline(ground_s, ground_z,
+                                   BridgeOutline("B", lower, upper))
+        self.assertEqual(r.span_count, 1)
+        self.assertTrue(any("墩底悬空" in w for w in r.warnings))
+
+    def test_trim_ends_to_ground(self):
+        """两端埋入地面以下的部分剪到最近的地面交点；中间段不动。"""
+        gs = [0, 3, 4, 6, 7, 10]
+        gz = [10, 10, 2, 2, 10, 10]
+        lower = [(3.1, 5.0), (3.5, 8.5), (6.5, 8.5), (6.9, 5.0)]
+        upper = [(3.0, 9.0), (7.0, 9.0)]
+        t_lo, ch_lo, w_lo = bridge_mod.trim_to_ground(lower, gs, gz)
+        self.assertTrue(ch_lo)
+        self.assertIsNone(w_lo)
+        self.assertEqual(len(t_lo), 4)          # 中间两点保留
+        self.assertAlmostEqual(t_lo[0][0], 3.3507462686567164, places=6)
+        self.assertAlmostEqual(t_lo[0][1], 7.1940298507462686, places=6)
+        self.assertAlmostEqual(t_lo[-1][0], 6.649253731343284, places=6)
+        self.assertAlmostEqual(t_lo[-1][1], 7.1940298507462686, places=6)
+        t_up, ch_up, w_up = bridge_mod.trim_to_ground(upper, gs, gz)
+        self.assertTrue(ch_up)
+        self.assertIsNone(w_up)
+        self.assertEqual(len(t_up), 2)
+        self.assertAlmostEqual(t_up[0][0], 3.125, places=9)
+        self.assertAlmostEqual(t_up[0][1], 9.0, places=9)
+        self.assertAlmostEqual(t_up[-1][0], 6.875, places=9)
+        self.assertAlmostEqual(t_up[-1][1], 9.0, places=9)
+
+    def test_trim_keeps_middle_pier_dips_and_above_ends(self):
+        """中间墩位下探段保留；两端本来就在地面以上的不剪；整条埋地保留并告警。"""
+        # 竖直墩壁多跨：两端(-1)埋地 -> 剪到 (1,0)/(6,0)；中间墩位段完整保留
+        lower = [(1, -1), (1, 4), (3, 4), (3, 0), (4, 0), (4, 4),
+                 (6, 4), (6, -1)]
+        t, ch, w = bridge_mod.trim_to_ground(lower, [0, 12], [0, 0])
+        self.assertTrue(ch)
+        self.assertIsNone(w)
+        self.assertEqual(len(t), 8)
+        self.assertAlmostEqual(t[0][0], 1.0, places=9)
+        self.assertAlmostEqual(t[0][1], 0.0, places=9)
+        self.assertAlmostEqual(t[-1][0], 6.0, places=9)
+        self.assertAlmostEqual(t[-1][1], 0.0, places=9)
+        # 两端都高于地面：不变
+        same, ch2, w2 = bridge_mod.trim_to_ground([(2, 20), (8, 20)],
+                                                  [0, 10], [0, 0])
+        self.assertFalse(ch2)
+        self.assertIsNone(w2)
+        self.assertEqual(same, [(2.0, 20.0), (8.0, 20.0)])
+        # 整条在地面以下：保留原样 + 告警
+        kept, ch3, w3 = bridge_mod.trim_to_ground([(2, -1), (8, -2)],
+                                                  [0, 10], [0, 0])
+        self.assertFalse(ch3)
+        self.assertIsNotNone(w3)
+        self.assertIn("不足 2 个点", w3)
+        self.assertEqual(kept, [(2.0, -1.0), (8.0, -2.0)])
+        # 分析结果里也会给出该告警
+        r = analyze_bridge_outline(
+            [0.0, 10.0], [0.0, 0.0],
+            BridgeOutline("B", [(2, -1), (8, -2)], [(0, 5), (10, 5)]))
+        self.assertTrue(any("下缘线" in w and "不足 2 个点" in w
+                            for w in r.warnings))
+
+    def test_structure_shading_polygons_match_area(self):
+        """结构面积填充条带（灰色阴影用）的面积之和 = S_结构。"""
+        def poly_area(poly):
+            s = 0.0
+            for i in range(len(poly)):
+                x1, y1 = poly[i]
+                x2, y2 = poly[(i + 1) % len(poly)]
+                s += x1 * y2 - x2 * y1
+            return abs(s) / 2.0
+
+        cases = [
+            ([0, 10], [0, 0], [(2, 3), (8, 3)], [(1, 5), (9, 5)]),
+            ([0, 12], [0, 0],
+             [(1, -1), (1, 4), (3, 4), (3, 0), (4, 0), (4, 4),
+              (6, 4), (6, -1)], [(0, 6), (12, 6)]),
+            ([0, 6], [0, 0],
+             [(0, -1), (1, 1), (2, 1), (3, -1), (4, 1), (5, 1), (6, -1)],
+             [(0, 2), (6, 2)]),
+        ]
+        for gs, gz, lower, upper in cases:
+            r = analyze_bridge_outline(gs, gz,
+                                       BridgeOutline("B", lower, upper))
+            total = sum(poly_area(p) for p in r.structure_polygons)
+            self.assertAlmostEqual(total, r.s_structure, places=7)
+            self.assertGreater(len(r.structure_polygons), 0)
+
+    def test_name_validation_and_suggest(self):
+        sec = make_compound_section()
+        sec.bridge_outlines = [BridgeOutline("桥涵1", [(0, 1), (1, 1)],
+                                             [(0, 2), (1, 2)])]
+        line = ProfileLine(name="L", sections=[sec])
+        self.assertEqual(line_bridge_names(line), ["桥涵1"])
+        self.assertIsNotNone(validate_name(line, ""))
+        self.assertIsNotNone(validate_name(line, "   "))
+        self.assertIsNotNone(validate_name(line, "桥涵1"))
+        self.assertIsNone(validate_name(line, "桥涵2"))
+        # 重命名自身时排除旧名
+        self.assertIsNone(validate_name(line, "桥涵1", exclude="桥涵1"))
+        self.assertEqual(suggest_name(line), "桥涵2")
+
+    def test_project_io_roundtrip_and_old_project_default(self):
+        sec = make_compound_section()
+        lower = [(25.0, 98.0), (27.0, 99.5), (33.0, 99.5), (35.0, 98.0)]
+        upper = [(24.0, 100.0), (27.0, 101.0), (33.0, 101.0), (36.0, 100.0)]
+        sec.bridge_outlines = [BridgeOutline("桥涵1", lower, upper)]
+        line = ProfileLine(name="L1", sections=[sec])
+        project = Project(profile_lines=[line])
+        cfg = Config()
+        data = project_io.project_to_dict(project, cfg)
+        # 往返：名称与坐标原样还原
+        proj2, _cfg2, _meta = project_io.dict_to_project(data)
+        sec2 = proj2.profile_lines[0].sections[0]
+        self.assertEqual(len(sec2.bridge_outlines), 1)
+        b2 = sec2.bridge_outlines[0]
+        self.assertEqual(b2.name, "桥涵1")
+        self.assertEqual(b2.lower, [(25.0, 98.0), (27.0, 99.5),
+                                    (33.0, 99.5), (35.0, 98.0)])
+        self.assertEqual(b2.upper, [(24.0, 100.0), (27.0, 101.0),
+                                    (33.0, 101.0), (36.0, 100.0)])
+        # 旧工程（没有 bridge_outlines 键）-> 空列表
+        for sd in data["profile_lines"][0]["sections"]:
+            sd.pop("bridge_outlines", None)
+        proj3, _cfg3, _meta3 = project_io.dict_to_project(data)
+        self.assertEqual(proj3.profile_lines[0].sections[0].bridge_outlines, [])
+
+    def test_analyze_bridge_against_real_section_shape(self):
+        """用 make_compound_section 的真实断面形态做一次端到端验算。"""
+        sec = make_compound_section()
+        # 断面：左岸 102、河底 97（s=30）、右岸 102.8
+        lower = [(20, 98.0), (25, 101.0), (45, 101.0), (50, 99.0)]
+        upper = [(19, 101.5), (25, 103.0), (45, 103.0), (51, 101.0)]
+        sec.bridge_outlines = [BridgeOutline("桥涵1", lower, upper)]
+        r = analyze_bridge_outline(sec.s, sec.z, sec.bridge_outlines[0])
+        self.assertEqual(r.span_count, 1)
+        self.assertGreater(r.s_upper, 0.0)
+        self.assertGreater(r.s_lower, 0.0)
+        self.assertAlmostEqual(r.s_structure, r.s_upper - r.s_lower, places=9)
+        self.assertEqual(len(bridge_mod.analyze_section(sec)), 1)
 
 
 if __name__ == "__main__":

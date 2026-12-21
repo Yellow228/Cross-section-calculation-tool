@@ -70,6 +70,22 @@ class SectionParams:
 
 
 @dataclass
+class BridgeOutline:
+    """手动点画的桥涵轮廓（按断面坐标 (起点距 s, 高程 z) 记录）。
+
+    下缘线 `lower`（红，含各孔下边界，多跨在墩位下探到地面/入土）与
+    上缘线 `upper`（绿，桥面/顶板上边界）各是一条折线；面积口径与
+    分孔计算见 `core.bridge_outline`。
+    """
+    name: str
+    lower: list[tuple[float, float]] = field(default_factory=list)
+    upper: list[tuple[float, float]] = field(default_factory=list)
+    # 雍水水面比降系数 k：Jb = k × 断面比降 J；允许范围 [1/3, 1/2]，默认 1/2。
+    # 越界（含旧工程缺字段）由核心计算与界面统一夹取到范围内。
+    backwater_ratio: float = 0.5
+
+
+@dataclass
 class Section:
     """一个断面。x/y 为平面坐标，s 为起点距，z 为高程。四者等长。
 
@@ -118,6 +134,11 @@ class Section:
     # 存索引而非高程：避免出现"存了一个不等于任何测点高程的水位"这种
     # 界面上无法还原、也无法再拾取回来的状态。
     disaster_idx_manual: Optional[int] = None
+
+    # ---- 手动点画的桥涵轮廓（不参与 H~Q 计算，只做几何面积统计）----
+    # 每个元素是一个 BridgeOutline（名称 + 上/下缘折线）；旧工程没有该字段时
+    # 读成空列表，工程文件格式版本不变（新键缺省即空）。
+    bridge_outlines: list[BridgeOutline] = field(default_factory=list)
 
     @property
     def n_points(self) -> int:

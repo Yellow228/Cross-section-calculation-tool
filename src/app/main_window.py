@@ -1,6 +1,6 @@
 """主窗口：顶部菜单栏 + 左侧纵断面线/断面树，右侧三个可视化 Tab。
 
-「计算设置」与「批量填写」放在顶部菜单栏，点一下弹出**非模态**面板——
+「计算设置」与「批量参数设置」放在顶部菜单栏，点一下弹出**非模态**面板——
 调阈值时要能一边改一边看右侧三张图跟着变，模态窗口会把交互挡死。
 """
 
@@ -37,6 +37,11 @@ from .section_editor import SectionEditorDialog
 from .section_view import PICK_LABELS, SectionView
 from .loss_dialog import LossDialog
 from .bridge_dialog import BridgeDialog
+from .bridge_outline_dialog import BridgeOutlineDialog
+from core.bridge_outline import (analyze_outline_for_section,
+                                clamp_backwater_ratio,
+                                validate_name as validate_bridge_name)
+from core.model import BridgeOutline
 
 # 载入数据后自动填补空参数用的默认值（原「参数集 xlsx」不提供，见 Q12）。
 # 只是让三张图不至于空着的兜底值，用户需按实际取值修改。
@@ -156,6 +161,18 @@ class MainWindow(QMainWindow):
         self.dlg_bridge.applied.connect(self._on_bridge_applied)
         self.dlg_bridge.groupChanged.connect(self._on_manual_group_changed)
 
+        # 桥涵信息窗口：本组手动点画的桥涵（上/下缘轮廓）与面积统计
+        self.dlg_bridge_outline = BridgeOutlineDialog(self)
+        self.dlg_bridge_outline.createRequested.connect(self._on_bridge_outline_create)
+        self.dlg_bridge_outline.editRequested.connect(self._on_bridge_outline_edit)
+        self.dlg_bridge_outline.renameRequested.connect(self._on_bridge_renamed)
+        self.dlg_bridge_outline.deleteRequested.connect(self._on_bridge_deleted)
+        self.dlg_bridge_outline.locateRequested.connect(self._on_bridge_located)
+        self.dlg_bridge_outline.ratioChanged.connect(self._on_bridge_ratio_changed)
+        self.dlg_bridge_outline.visibilityChanged.connect(
+            self._on_bridge_visibility_changed)
+        self.dlg_bridge_outline.groupChanged.connect(self._on_manual_group_changed)
+
         self.dlg_settings.changed.connect(self._on_settings_changed)
         self.dlg_settings.thresholdsChanged.connect(self._on_thresholds_changed)
         self.dlg_settings.exportChanged.connect(self._on_export_settings_changed)
@@ -214,21 +231,24 @@ class MainWindow(QMainWindow):
         act_set = mb.addAction("计算设置")
         act_set.setToolTip("断面模式 / 水位步长 / 桩号原点 / 陡坡·缓坡阈值 / CSV 编码")
         act_set.triggered.connect(self.dlg_settings.popup)
-        act_batch = mb.addAction("批量填写")
+        # 批量参数设置：批量填写 + 按纵断面推算比降 + 局部损失系数
+        m_batch = mb.addMenu("批量参数设置")
+        m_batch.setToolTip("批量参数相关功能：批量填写、按纵断面推算比降、局部损失系数")
+        act_batch = m_batch.addAction("批量填写")
         act_batch.setToolTip(
             "按页签（流量 / 比降 / 糙率）批量填写当前组的断面参数；支持从 Excel 粘贴")
         act_batch.triggered.connect(self._open_batch_dialog)
-        act_slope = mb.addAction("按纵断面推算比降")
+        act_slope = m_batch.addAction("按纵断面推算比降")
         act_slope.setToolTip("用纵断面实测数据推算各断面的河道平均比降（先出建议值再确认）")
         act_slope.triggered.connect(self._open_slope_dialog)
-        act_hydro = mb.addAction("一维水面线推算")
-        act_hydro.setToolTip("RASlite 引擎：一维水面线推算")
-        act_hydro.triggered.connect(self._open_hydro_dialog)
-        act_loss = mb.addAction("局部损失系数")
+        act_loss = m_batch.addAction("局部损失系数")
         act_loss.setToolTip(
             "逐断面设置收缩/扩张系数。留空 = 用默认值（收缩 0.1 / 扩张 0.3）；"
             "系数作用于「本断面→下游断面」这一跨，最下游断面的值不生效。")
         act_loss.triggered.connect(self._open_loss_dialog)
+        act_hydro = mb.addAction("一维水面线推算")
+        act_hydro.setToolTip("RASlite 引擎：一维水面线推算")
+        act_hydro.triggered.connect(self._open_hydro_dialog)
         act_zone = mb.addAction("分区调节")
         act_zone.setToolTip(
             "手动指定深泓点与分区边界。只能在断面形态图上拾取实测测点；"
@@ -239,11 +259,20 @@ class MainWindow(QMainWindow):
             "手动指定成灾水位。只能在断面形态图上拾取实测测点；"
             "跟随左侧当前选中的断面。")
         act_disaster.triggered.connect(self._open_disaster_dialog)
-        act_bridge = mb.addAction("桥断面投影")
+        # 碍洪构筑物：桥断面投影 + 桥涵信息（手动桥涵轮廓）归入同一菜单栏
+        m_barrier = mb.addMenu("碍洪构筑物")
+        m_barrier.setToolTip("碍洪构筑物相关功能：桥断面投影、桥涵信息")
+        act_bridge = m_barrier.addAction("桥断面投影")
         act_bridge.setToolTip(
             "把当前分组保留的桥断面投影叠加到断面图上：按桥断面中点→断面深泓点"
             "就近匹配（自动默认 ≤20 m），也可逐断面手动选择；默认不投影。")
         act_bridge.triggered.connect(self._open_bridge_dialog)
+        act_bridge_outline = m_barrier.addAction("桥涵信息")
+        act_bridge_outline.setToolTip(
+            "本组所有横断面上手动点画的桥涵（下缘红、上缘绿）："
+            "新建/重命名/删除/编辑顶点/定位，并展示沟宽、沟深、S_上、S_下、S_结构、"
+            "阻水面积比、库容与各孔明细。")
+        act_bridge_outline.triggered.connect(self._open_bridge_outline_dialog)
 
         m_help = mb.addMenu("帮助")
         act_about = m_help.addAction("关于…")
@@ -299,6 +328,10 @@ class MainWindow(QMainWindow):
         self.view_section.picked.connect(self._on_section_picked)
         self.view_section.pickCancelled.connect(lambda: self._set_pick_hint(None))
         self.view_section.pickMissed.connect(self._on_pick_missed)
+        self.view_section.bridgeCommitted.connect(self._on_bridge_committed)
+        self.view_section.bridgeEdited.connect(self._on_bridge_edited)
+        self.view_section.bridgeNotice.connect(
+            lambda msg: self.lbl_status.setText(msg))
         self.tabs = QTabWidget()
         self.tabs.addTab(self.view_section, "断面形态")
         self.tabs.addTab(self.view_rating, "水位–流量曲线")
@@ -1056,6 +1089,259 @@ class MainWindow(QMainWindow):
             f"「{line.name}」桥断面投影已更新：{n} 个断面已设置投影"
             f"（最大自动匹配距离 {max_dist:g} m）。")
 
+    # ---------------- 桥涵信息（手动桥涵轮廓）----------------
+    def _open_bridge_outline_dialog(self):
+        if self.project is None:
+            QMessageBox.information(self, "提示", "请先载入数据。")
+            return
+        if not self.project.profile_lines:
+            QMessageBox.information(self, "提示", "工程里没有纵断面线。")
+            return
+        sec = self._current_section()
+        self.dlg_bridge_outline.set_context(
+            self.project, max(self.lst_lines.currentRow(), 0),
+            sec.name if sec is not None else None,
+            show_bridge=bool(getattr(self.cfg, "show_bridge_outlines", True)))
+        self.dlg_bridge_outline.popup()
+
+    def _switch_to_section_for_bridge(self, line_idx: int, sec_name: str):
+        """切到指定线/断面并刷新视图；找不到返回 None。"""
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return None
+        ln = self.project.profile_lines[line_idx]
+        row = next((i for i, s in enumerate(ln.sections) if s.name == sec_name), None)
+        if row is None:
+            return None
+        if self.lst_lines.currentRow() != line_idx:
+            self.lst_lines.setCurrentRow(line_idx)
+        if 0 <= row < self.lst_secs.count() and self.lst_secs.currentRow() != row:
+            self.lst_secs.setCurrentRow(row)
+        self.tabs.setCurrentWidget(self.view_section)
+        self._refresh_current_views()
+        return ln.sections[row]
+
+    def _on_bridge_ratio_changed(self, line_idx: int, sec_name: str, name: str,
+                                 ratio: float):
+        """修改单个桥涵的雍水比降系数 k（夹到 1/3~1/2），实时重算并标脏。"""
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        outline = next((b for b in sec.bridge_outlines if b.name == name), None)
+        if outline is None:
+            return
+        outline.backwater_ratio = clamp_backwater_ratio(ratio)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.lbl_status.setText(
+            f"桥涵「{name}」雍水比降系数 k = {outline.backwater_ratio:.4f}"
+            f"（Jb = k × 断面比降 J），相关数据已更新。")
+
+    def _on_bridge_visibility_changed(self, show: bool):
+        """「桥涵信息」窗口的「隐藏桥涵」开关：只影响显示与绘制入口，不改数据。"""
+        show = bool(show)
+        self.cfg.show_bridge_outlines = show
+        was_draw = False
+        if not show and self.view_section.bridge_mode is not None:
+            if self.view_section.bridge_mode == "edit":
+                # 退出编辑状态：先剪切两端并写回，再隐藏
+                self._bridge_edit_target = self._current_section()
+                try:
+                    self.view_section.finish_bridge_edit()
+                finally:
+                    self._bridge_edit_target = None
+            else:
+                was_draw = True
+                self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+        self._set_dirty()
+        self._refresh_current_views()
+        if show:
+            self.lbl_status.setText(
+                "已显示桥涵：断面形态图恢复显示桥涵轮廓与面积信息。")
+        else:
+            msg = ("已隐藏桥涵：断面形态图不再显示桥涵轮廓与面积信息，"
+                   "也不能新建/编辑顶点（数据与表格保留）。")
+            if was_draw:
+                msg += " 未完成的桥涵绘制已取消。"
+            self.lbl_status.setText(msg)
+
+    def _on_bridge_outline_create(self, line_idx: int, sec_name: str, name: str):
+        if self.project is None:
+            return
+        if not getattr(self.cfg, "show_bridge_outlines", True):
+            QMessageBox.information(
+                self, "已隐藏桥涵",
+                "当前已勾选「隐藏桥涵」。\n\n"
+                "请先在「桥涵信息」窗口取消勾选「隐藏桥涵」，再新建桥涵。")
+            return
+        if not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        err = validate_bridge_name(ln, name)
+        if err:
+            QMessageBox.warning(self, "无法新建桥涵", err)
+            return
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            QMessageBox.warning(self, "无法新建桥涵",
+                                f"找不到断面「{sec_name}」，它可能已被删除。")
+            return
+        if not self.view_section.begin_bridge_draw(name):
+            QMessageBox.warning(self, "无法开始绘制",
+                                "当前没有可用的断面数据，无法开始画线。")
+            return
+        # 不隐藏「桥涵信息」窗口，只把主窗口置前，方便边看列表边画线
+        self.raise_()
+        self.activateWindow()
+        self.lbl_status.setText(
+            f"正在新建桥涵「{name}」：请先在「断面形态」图上逐点点击画"
+            f"【下缘线（红色）】，右键或 Enter 完成后再画上缘线（绿色）。")
+
+    def _on_bridge_outline_edit(self, line_idx: int, sec_name: str, name: str):
+        if not getattr(self.cfg, "show_bridge_outlines", True):
+            QMessageBox.information(
+                self, "已隐藏桥涵",
+                "当前已勾选「隐藏桥涵」。\n\n"
+                "请先在「桥涵信息」窗口取消勾选「隐藏桥涵」，再编辑顶点。")
+            return
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            QMessageBox.warning(self, "无法编辑",
+                                f"找不到断面「{sec_name}」，它可能已被删除。")
+            return
+        if not self.view_section.begin_bridge_edit(name):
+            QMessageBox.warning(self, "无法编辑",
+                                f"断面「{sec_name}」上找不到桥涵「{name}」，"
+                                f"或它的轮廓数据无效。")
+            return
+        # 不隐藏「桥涵信息」窗口，只把主窗口置前
+        self.raise_()
+        self.activateWindow()
+        self.lbl_status.setText(
+            f"正在编辑桥涵「{name}」：按住拖动红色/绿色线的顶点微调；"
+            f"Ctrl+Z 撤销；右键 / Enter / Esc 结束编辑。")
+
+    def _on_bridge_committed(self, name: str, lower, upper):
+        """画线完成（下缘+上缘均有效）：写入断面并刷新。"""
+        sec = self._current_section()
+        if sec is None:
+            return
+        bridge = BridgeOutline(name=name,
+                               lower=[(float(p[0]), float(p[1])) for p in lower],
+                               upper=[(float(p[0]), float(p[1])) for p in upper])
+        existing = sec.bridge_outlines
+        for i, old in enumerate(existing):
+            if old.name == name:
+                existing[i] = bridge
+                break
+        else:
+            existing.append(bridge)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.view_section.set_active_bridge(name)
+        self.dlg_bridge_outline.select_bridge(sec.name, name)
+        res = analyze_outline_for_section(sec, bridge)
+        msg = (f"桥涵「{name}」已保存到断面 {sec.name}：S上={res.s_upper:.2f}，"
+               f"S下={res.s_lower:.2f}，S结构={res.s_structure:.2f} m²"
+               f"（{res.span_count} 孔）。")
+        if res.warnings:
+            msg += " 告警：" + "；".join(res.warnings[:2])
+        self.lbl_status.setText(msg)
+
+    def _finish_bridge_edit_before_switch(self):
+        """离开当前断面前结束桥涵顶点编辑（剪切两端并写回旧断面）。
+
+        `_on_bridge_edited` 在切换途中靠 `_bridge_edit_target` 定位旧断面，
+        且跳过 `_refresh_current_views`（切完后的正常刷新会统一刷新）。
+        """
+        if self.view_section.bridge_mode != "edit":
+            return
+        old_sec = self.view_section.sec
+        if old_sec is None:
+            self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+            return
+        self._bridge_edit_target = old_sec
+        try:
+            self.view_section.finish_bridge_edit()
+        finally:
+            self._bridge_edit_target = None
+
+    def _on_bridge_edited(self, name: str, lower, upper):
+        """顶点拖动 / 撤销 / 退出编辑剪切后：把工作副本写回模型并刷新。"""
+        target = getattr(self, "_bridge_edit_target", None)
+        sec = target if target is not None else self._current_section()
+        if sec is None:
+            return
+        outline = next((b for b in sec.bridge_outlines if b.name == name), None)
+        if outline is None:
+            return
+        outline.lower = [(float(p[0]), float(p[1])) for p in lower]
+        outline.upper = [(float(p[0]), float(p[1])) for p in upper]
+        self._set_dirty()
+        if target is not None:
+            return                              # 切换途中：稍后的正常刷新会接管
+        self._refresh_current_views()
+        res = analyze_outline_for_section(sec, outline)
+        msg = (f"桥涵「{name}」轮廓已调整：S上={res.s_upper:.2f}，"
+               f"S下={res.s_lower:.2f}，S结构={res.s_structure:.2f} m²"
+               f"（{res.span_count} 孔）。")
+        if res.warnings:
+            msg += " 告警：" + "；".join(res.warnings[:2])
+        self.lbl_status.setText(msg)
+
+    def _on_bridge_renamed(self, line_idx: int, sec_name: str, old: str, new: str):
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        err = validate_bridge_name(ln, new, exclude=old)
+        if err:
+            QMessageBox.warning(self, "重命名失败", err)
+            self._refresh_current_views()
+            return
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        outline = next((b for b in sec.bridge_outlines if b.name == old), None)
+        if outline is None:
+            self._refresh_current_views()
+            return
+        new_name = new.strip()
+        if self.view_section.bridge_mode is not None and self._current_section() is sec:
+            self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+        outline.name = new_name
+        self._set_dirty()
+        self._refresh_current_views()
+        self.dlg_bridge_outline.select_bridge(sec_name, new_name)
+        self.lbl_status.setText(
+            f"已把断面 {sec_name} 的桥涵「{old}」重命名为「{new_name}」。")
+
+    def _on_bridge_deleted(self, line_idx: int, sec_name: str, name: str):
+        if self.project is None or not (0 <= line_idx < len(self.project.profile_lines)):
+            return
+        ln = self.project.profile_lines[line_idx]
+        sec = next((s for s in ln.sections if s.name == sec_name), None)
+        if sec is None:
+            return
+        before = len(sec.bridge_outlines)
+        sec.bridge_outlines[:] = [b for b in sec.bridge_outlines if b.name != name]
+        if len(sec.bridge_outlines) == before:
+            return
+        if (self.view_section.bridge_mode is not None
+                and self._current_section() is sec):
+            self.view_section.cancel_bridge_mode(notify=False, refresh=False)
+        self._set_dirty()
+        self._refresh_current_views()
+        self.lbl_status.setText(f"已删除断面 {sec_name} 的桥涵「{name}」。")
+
+    def _on_bridge_located(self, line_idx: int, sec_name: str, name: str):
+        sec = self._switch_to_section_for_bridge(line_idx, sec_name)
+        if sec is None:
+            return
+        self.view_section.set_active_bridge(name)
+        self.lbl_status.setText(f"已定位到断面 {sec_name} 的桥涵「{name}」。")
+
     def _on_loss_applied(self, line_idx: int, cfg):
         """写回该线的 loss_overrides。
 
@@ -1283,6 +1569,9 @@ class MainWindow(QMainWindow):
         # 同一组重复推送时面板内部会跳过重建，不会抹掉用户正在编辑的格子。
         self.dlg_loss.set_context(self.project, self.infos, idx)
         self.dlg_bridge.set_context(self.project, self.infos, self.cfg, idx)
+        self.dlg_bridge_outline.set_context(
+            self.project, idx, sec.name if sec is not None else None,
+            show_bridge=bool(getattr(self.cfg, "show_bridge_outlines", True)))
 
     def _current_section(self):
         ln = self._current_line()
@@ -1461,6 +1750,8 @@ class MainWindow(QMainWindow):
         return self.project.profile_lines[self.lst_lines.currentRow()]
 
     def _on_line_changed(self, row: int):
+        # 换线/换断面前：若正在顶点编辑，先按地面线剪切两端并写回旧断面
+        self._finish_bridge_edit_before_switch()
         # 纵剖面图直接跟随这里的选中项，不再单独设下拉框
         self.view_profile.set_line(max(row, 0))
         ln = self._current_line()
@@ -1493,6 +1784,8 @@ class MainWindow(QMainWindow):
         self._sync_editor_selection(self._current_section())
 
     def _on_section_changed(self, row: int):
+        # 切走前若正在编辑桥涵顶点：先剪切两端并写回旧断面
+        self._finish_bridge_edit_before_switch()
         ln = self._current_line()
         if ln is None or row < 0 or row >= len(ln.sections):
             self.param_panel.set_current(None)
@@ -1539,7 +1832,9 @@ class MainWindow(QMainWindow):
             self.view_section.set_data(sec, self.results[sec.name],
                                        self.infos[sec.name], ch,
                                        hydro1d_level=hy_lvl,
-                                       bridge_projs=bridge_projs)
+                                       bridge_projs=bridge_projs,
+                                       bridge_visible=bool(getattr(
+                                           self.cfg, "show_bridge_outlines", True)))
             self.view_rating.set_data(ordered, sec.name)
         else:
             self.view_rating.set_data(ordered, None)

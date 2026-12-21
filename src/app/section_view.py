@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+import math
+
+from matplotlib.collections import PolyCollection
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton,
@@ -21,9 +24,13 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton,
 
 from core.geom import section_geom, wetted_polygons
 from core.bridge_match import BRIDGE_DASHES
-from core.model import Section, SectionResult, TerrainInfo
+from core.bridge_outline import (analyze_outline_for_section, prepare_polyline,
+                                 trim_to_ground)
+from core.model import BridgeOutline, Section, SectionResult, TerrainInfo
 
-from .canvas_base import (COLOR_BED, COLOR_BRIDGE, COLOR_DESIGN, COLOR_DISASTER,
+from .canvas_base import (COLOR_BED, COLOR_BRIDGE, COLOR_BRIDGE_FILL,
+                          COLOR_BRIDGE_LOWER, COLOR_BRIDGE_UPPER,
+                          COLOR_DESIGN, COLOR_DISASTER,
                           COLOR_PEAK, COLOR_PICK, COLOR_PLUS, COLOR_THALWEG,
                           COLOR_TURN, COLOR_WARN, COLOR_WATER, COLOR_HYDRO1D,
                           PlotPanel, place_hover_note)
@@ -52,6 +59,17 @@ class SectionView(QWidget):
     pickMissed = Signal()
     #: 拾取模式开关变化（供面板同步提示条）
     pickModeChanged = Signal(object)   # str | None
+    #: 画完一个桥涵（下缘+上缘均已有效）：(名称, 下缘点列, 上缘点列)
+    bridgeCommitted = Signal(str, object, object)
+    #: 拖动顶点 / 撤销后：(名称, 下缘点列, 上缘点列)
+    bridgeEdited = Signal(str, object, object)
+    #: 桥涵操作过程中的提示 / 错误（显示到状态栏）
+    bridgeNotice = Signal(str)
+    #: 桥涵模式变化：None / "draw" / "edit"
+    bridgeModeChanged = Signal(object)
+
+    #: 顶点吸附半径（屏幕像素）
+    BRIDGE_SNAP_PX = 14.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -67,6 +85,27 @@ class SectionView(QWidget):
         self._hover_idx: int | None = None
         self._pick_cids: list[int] = []
         self._cursor_before = None
+
+        # ---- 手动桥涵轮廓（画线 / 拖动顶点）----
+        self._bridge_mode: str | None = None      # None / "draw" / "edit"
+        self._bridge_name: str | None = None
+        self._bridge_phase: str | None = None     # 画线阶段："lower" / "upper"
+        self._bridge_lower: list[tuple[float, float]] = []
+        self._bridge_upper: list[tuple[float, float]] = []
+        self._bridge_active: str | None = None    # 定位/高亮的桥涵名
+        self._bridge_hover: tuple[float, float] | None = None
+        self._bridge_hover_vertex: tuple[str, int] | None = None
+        self._bridge_drag: dict | None = None
+        self._bridge_undo: list[tuple[list, list]] = []
+        self._bridge_cids: list[int] = []
+        self._bridge_cursor_before = None
+        # 是否显示手动桥涵轮廓（由「桥涵信息」窗口的「隐藏桥涵」开关控制）
+        self._bridge_visible = True
+
+        # 视口保持：同一断面内的刷新（画线/拖动顶点/水位滑块/显示开关等）
+        # 不自动缩放坐标轴，保持当前视口；切到别的断面才重新自动拟合。
+        self._view_sec = None
+        self._view_limits: tuple[tuple[float, float], tuple[float, float]] | None = None
 
         self.plot = PlotPanel(self)
 
@@ -107,10 +146,24 @@ class SectionView(QWidget):
         pick_row.addWidget(self.lbl_pick, 1)
         pick_row.addWidget(self.btn_pick_cancel)
 
+        # —— 桥涵画线 / 顶点编辑提示条（平时隐藏）——
+        self.lbl_bridge = QLabel("")
+        self.lbl_bridge.setWordWrap(True)
+        self.lbl_bridge.setStyleSheet(
+            "background:#FFF4E5; color:#8A4B00; padding:5px 8px; border-radius:5px;")
+        self.lbl_bridge.setVisible(False)
+        self.btn_bridge_cancel = QPushButton("取消 (Esc)")
+        self.btn_bridge_cancel.setVisible(False)
+        self.btn_bridge_cancel.clicked.connect(self._on_bridge_cancel_button)
+        bridge_row = QHBoxLayout()
+        bridge_row.addWidget(self.lbl_bridge, 1)
+        bridge_row.addWidget(self.btn_bridge_cancel)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
         lay.addLayout(pick_row)
+        lay.addLayout(bridge_row)
         lay.addLayout(ctrl)
 
         self.plot.draw_placeholder()
@@ -119,12 +172,29 @@ class SectionView(QWidget):
     def set_data(self, sec: Section | None, res: SectionResult | None,
                  info: TerrainInfo | None, chainage: float | None = None,
                  hydro1d_level: float | None = None,
-                 bridge_projs: list[tuple[str, list[float], list[float]]] | None = None):
+                 bridge_projs: list[tuple[str, list[float], list[float]]] | None = None,
+                 bridge_visible: bool = True):
+        old_sec = self.sec
+        self._bridge_visible = bool(bridge_visible)
+        if not self._bridge_visible and self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
+        if sec is not old_sec:
+            was_draw = self._bridge_mode == "draw"
+            if self._bridge_mode is not None:
+                self.cancel_bridge_mode(notify=False, refresh=False)
+            self._bridge_active = None
+            # 换断面才重新自动拟合视口；同一断面内的刷新保持视口不动
+            self._view_sec = None
+            self._view_limits = None
+            if was_draw:
+                self.bridgeNotice.emit("切换了断面，未完成的桥涵绘制已取消。")
         self.sec, self.res, self.info = sec, res, info
         self._chainage = chainage
         self._hydro1d_level = hydro1d_level
         self._bridge_projs = list(bridge_projs or [])
         if sec is None or info is None:
+            self._view_sec = None
+            self._view_limits = None
             self.plot.draw_placeholder()
             return
         self._reset_level(True)
@@ -138,6 +208,9 @@ class SectionView(QWidget):
         """进入拾取模式。返回 False 表示当前没有断面、进不去。"""
         if mode not in PICK_LABELS or self.sec is None or self.info is None:
             return False
+        # 桥涵画线/编辑与拾取互斥
+        if self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
         # ⚠ 必须先把导航工具栏从平移/缩放模式退回空闲。
         #   工具栏处于这两种模式时会**吃掉左键点击**，但 motion 事件照样发出来，
         #   于是表现成"悬浮吸附还在、点击却毫无反应"——用户几乎不可能自查出来
@@ -267,6 +340,534 @@ class SectionView(QWidget):
         if self._pick_mode is not None and event.key == "escape":
             self.cancel_pick()
 
+    # ---------------- 桥涵轮廓：画线 / 顶点编辑 ----------------
+    @property
+    def bridge_mode(self) -> str | None:
+        return self._bridge_mode
+
+    def begin_bridge_draw(self, name: str) -> bool:
+        """进入新建桥涵画线模式：先下缘（红），再上缘（绿）。"""
+        if self.sec is None or self.info is None:
+            return False
+        if not self._bridge_visible:
+            self.bridgeNotice.emit(
+                "当前已隐藏桥涵：请先在「桥涵信息」窗口取消勾选「隐藏桥涵」。")
+            return False
+        name = (name or "").strip()
+        if not name:
+            return False
+        if self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
+        self.cancel_pick(notify=False)
+        self._reset_toolbar()
+        self._bridge_mode = "draw"
+        self._bridge_name = name
+        self._bridge_phase = "lower"
+        self._bridge_lower = []
+        self._bridge_upper = []
+        self._bridge_active = name
+        self._bridge_hover = None
+        self._bridge_hover_vertex = None
+        self._bridge_drag = None
+        self._bridge_undo = []
+        self._connect_bridge_events()
+        self._bridge_cursor_before = self.plot.canvas.cursor()
+        self.plot.canvas.setCursor(Qt.CrossCursor)
+        self.lbl_bridge.setVisible(True)
+        self.btn_bridge_cancel.setVisible(True)
+        self._update_bridge_hint()
+        self.bridgeModeChanged.emit("draw")
+        self.refresh()
+        return True
+
+    def begin_bridge_edit(self, name: str) -> bool:
+        """进入现有桥涵的顶点编辑模式：拖动顶点微调，Ctrl+Z 撤销。"""
+        if self.sec is None or self.info is None:
+            return False
+        if not self._bridge_visible:
+            self.bridgeNotice.emit(
+                "当前已隐藏桥涵：请先在「桥涵信息」窗口取消勾选「隐藏桥涵」。")
+            return False
+        outline = next((b for b in (getattr(self.sec, "bridge_outlines", None) or [])
+                        if b.name == name), None)
+        if outline is None:
+            self.bridgeNotice.emit(f"当前断面上找不到桥涵「{name}」。")
+            return False
+        lo, e1 = prepare_polyline(outline.lower)
+        up, e2 = prepare_polyline(outline.upper)
+        if e1 or e2:
+            self.bridgeNotice.emit("该桥涵轮廓数据无效，无法进入顶点编辑。")
+            return False
+        if self._bridge_mode is not None:
+            self.cancel_bridge_mode(notify=False, refresh=False)
+        self.cancel_pick(notify=False)
+        self._reset_toolbar()
+        self._bridge_mode = "edit"
+        self._bridge_name = name
+        self._bridge_phase = None
+        self._bridge_lower = [tuple(p) for p in lo]
+        self._bridge_upper = [tuple(p) for p in up]
+        self._bridge_active = name
+        self._bridge_hover = None
+        self._bridge_hover_vertex = None
+        self._bridge_drag = None
+        self._bridge_undo = []
+        self._connect_bridge_events()
+        self._bridge_cursor_before = self.plot.canvas.cursor()
+        self.lbl_bridge.setVisible(True)
+        self.btn_bridge_cancel.setVisible(True)
+        self._update_bridge_hint()
+        self.bridgeModeChanged.emit("edit")
+        self.refresh()
+        return True
+
+    def set_active_bridge(self, name: str | None):
+        """高亮定位某个桥涵（仅显示效果）。"""
+        self._bridge_active = name
+        if self.sec is not None:
+            self.refresh()
+
+    def cancel_bridge_mode(self, notify: bool = True, refresh: bool = True):
+        """退出桥涵画线/顶点编辑模式（未提交的画线由调用方丢弃）。"""
+        if self._bridge_mode is None:
+            return
+        was_draw = self._bridge_mode == "draw"
+        self._detach_bridge_events()
+        self._bridge_mode = None
+        self._bridge_name = None
+        self._bridge_phase = None
+        self._bridge_lower = []
+        self._bridge_upper = []
+        self._bridge_hover = None
+        self._bridge_hover_vertex = None
+        self._bridge_drag = None
+        self._bridge_undo = []
+        self.bridgeModeChanged.emit(None)
+        if notify and was_draw:
+            self.bridgeNotice.emit("已取消桥涵绘制。")
+        if refresh and self.sec is not None:
+            self.refresh()
+
+    def _detach_bridge_events(self):
+        for cid in self._bridge_cids:
+            try:
+                self.plot.canvas.mpl_disconnect(cid)
+            except Exception:                       # pragma: no cover
+                pass
+        self._bridge_cids = []
+        if self._bridge_cursor_before is not None:
+            try:
+                self.plot.canvas.setCursor(self._bridge_cursor_before)
+            except Exception:                       # pragma: no cover
+                pass
+            self._bridge_cursor_before = None
+        self.lbl_bridge.setVisible(False)
+        self.btn_bridge_cancel.setVisible(False)
+
+    def _connect_bridge_events(self):
+        c = self.plot.canvas
+        handlers = [("key_press_event", self._on_bridge_key),
+                    ("motion_notify_event", self._on_bridge_motion),
+                    ("button_press_event", self._on_bridge_press)]
+        if self._bridge_mode == "edit":
+            handlers.append(("button_release_event", self._on_bridge_release))
+        for ev, fn in handlers:
+            self._bridge_cids.append(c.mpl_connect(ev, fn))
+
+    def _update_bridge_hint(self):
+        if self._bridge_mode == "draw":
+            name = self._bridge_name
+            if self._bridge_phase == "lower":
+                txt = (f"新建桥涵「{name}」：正在绘制下缘线（红色）——左键逐点添加；"
+                       f"右键 / Enter 完成下缘；Ctrl+Z 撤销上一点；Esc 取消整个桥涵。")
+            else:
+                txt = (f"新建桥涵「{name}」：下缘线已完成。正在绘制上缘线（绿色）——"
+                       f"左键逐点添加；右键 / Enter 完成并保存；"
+                       f"Ctrl+Z 撤销上一点；Esc 取消。")
+            self.btn_bridge_cancel.setText("取消 (Esc)")
+        elif self._bridge_mode == "edit":
+            txt = (f"编辑桥涵「{self._bridge_name}」：按住拖动红色/绿色线的顶点微调"
+                   f"（可拖成竖直段/回折，支持桥墩竖直侧壁）；Ctrl+Z 撤销；"
+                   f"右键 / Enter / Esc 结束编辑。")
+            self.btn_bridge_cancel.setText("结束编辑 (Esc)")
+        else:
+            return
+        self.lbl_bridge.setText(txt)
+
+    def _on_bridge_cancel_button(self):
+        if self._bridge_mode == "draw":
+            name = self._bridge_name
+            self.cancel_bridge_mode(notify=False)
+            self.bridgeNotice.emit(f"已取消新建桥涵「{name}」（未保存）。")
+        elif self._bridge_mode == "edit":
+            self._end_bridge_edit()
+
+    def _end_bridge_edit(self):
+        self.finish_bridge_edit()
+
+    def finish_bridge_edit(self):
+        """退出顶点编辑：按地面线剪掉上下缘线两端埋入段（变化则写回模型）。
+
+        编辑拖动过程中不剪；退出时统一剪一次。剪完不足 2 点时保留原样并提示。
+        """
+        if self._bridge_mode != "edit":
+            return
+        name = self._bridge_name
+        lower = [tuple(p) for p in self._bridge_lower]
+        upper = [tuple(p) for p in self._bridge_upper]
+        changed = False
+        warns: list[str] = []
+        sec = self.sec
+        if sec is not None:
+            lt, ch, w = trim_to_ground(lower, sec.s, sec.z)
+            if w:
+                warns.append(f"下缘线：{w}")
+            elif ch:
+                lower = list(lt)
+                changed = True
+            ut, ch2, w2 = trim_to_ground(upper, sec.s, sec.z)
+            if w2:
+                warns.append(f"上缘线：{w2}")
+            elif ch2:
+                upper = list(ut)
+                changed = True
+        self.cancel_bridge_mode(notify=False, refresh=False)
+        if changed:
+            self.bridgeEdited.emit(name, lower, upper)
+        else:
+            self.refresh()
+        msg = f"已结束桥涵「{name}」的顶点编辑。"
+        if changed:
+            msg += " 已按地面线剪掉两端埋入部分。"
+        if warns:
+            msg += " " + "；".join(warns)
+        self.bridgeNotice.emit(msg)
+
+    def _on_bridge_key(self, event):
+        if self._bridge_mode is None:
+            return
+        key = (getattr(event, "key", None) or "").lower()
+        if key == "escape":
+            self._on_bridge_cancel_button()
+            return
+        if key in ("ctrl+z", "cmd+z"):
+            self._bridge_undo_step()
+            return
+        if key in ("enter", "return"):
+            if self._bridge_mode == "draw":
+                self._finish_bridge_phase()
+            else:
+                self._end_bridge_edit()
+
+    def _finish_bridge_phase(self):
+        """完成当前绘制阶段；上缘完成后提交整个桥涵。"""
+        if self._bridge_mode != "draw":
+            return
+        phase = self._bridge_phase
+        pts = self._bridge_lower if phase == "lower" else self._bridge_upper
+        label = "下缘" if phase == "lower" else "上缘"
+        cleaned, err = prepare_polyline(pts)
+        if err:
+            self.bridgeNotice.emit(f"{label}线无效：{err}。请继续添加点，或用 Ctrl+Z 撤销。")
+            return
+        if phase == "lower":
+            self._bridge_lower = cleaned
+            self._bridge_phase = "upper"
+            self._bridge_hover = None
+            self._update_bridge_hint()
+            self.refresh()
+            return
+        self._bridge_upper = cleaned
+        name = self._bridge_name
+        lower = [tuple(p) for p in self._bridge_lower]
+        upper = [tuple(p) for p in cleaned]
+        # 提交保存时直接剪掉上下缘线两端埋入地面以下的部分（中间段保留）；
+        # 剪完不足 2 点则保留原样，告警由分析结果给出。
+        sec = self.sec
+        if sec is not None:
+            lt, ch, _w = trim_to_ground(lower, sec.s, sec.z)
+            if not _w and ch:
+                lower = list(lt)
+            ut, ch2, _w2 = trim_to_ground(upper, sec.s, sec.z)
+            if not _w2 and ch2:
+                upper = list(ut)
+        self.cancel_bridge_mode(notify=False, refresh=False)
+        self.bridgeCommitted.emit(name, lower, upper)
+
+    def _bridge_undo_step(self):
+        if self._bridge_mode == "draw":
+            phase = self._bridge_phase
+            if phase == "upper":
+                if self._bridge_upper:
+                    self._bridge_upper.pop()
+                else:
+                    # 上缘还没开始点：撤回下缘的最后一点，退回下缘阶段
+                    self._bridge_phase = "lower"
+                    if self._bridge_lower:
+                        self._bridge_lower.pop()
+                    else:
+                        self.bridgeNotice.emit("没有可撤销的点。")
+                self._update_bridge_hint()
+                self.refresh()
+            elif self._bridge_lower:
+                self._bridge_lower.pop()
+                self.refresh()
+            else:
+                self.bridgeNotice.emit("没有可撤销的点。")
+            return
+        if self._bridge_mode == "edit":
+            if not self._bridge_undo:
+                self.bridgeNotice.emit("没有可撤销的操作。")
+                return
+            low, up = self._bridge_undo.pop()
+            self._bridge_lower = [tuple(p) for p in low]
+            self._bridge_upper = [tuple(p) for p in up]
+            self._bridge_drag = None
+            self._bridge_hover_vertex = None
+            self.bridgeEdited.emit(self._bridge_name, list(self._bridge_lower),
+                                   list(self._bridge_upper))
+            self.refresh()
+
+    def _on_bridge_press(self, event):
+        if self._bridge_mode is None:
+            return
+        if self._bridge_mode == "draw":
+            if event.button == 3:                    # 右键：完成当前线
+                self._finish_bridge_phase()
+                return
+            if event.button != 1 or not self._toolbar_idle():
+                return
+            if event.xdata is None or event.ydata is None:
+                return
+            pt = (float(event.xdata), float(event.ydata))
+            if self._bridge_phase == "lower":
+                self._bridge_lower.append(pt)
+            else:
+                self._bridge_upper.append(pt)
+            self._bridge_hover = pt
+            self.refresh()
+            return
+
+        # ---- 编辑模式：按住顶点开始拖动 ----
+        if event.button == 3:
+            self._end_bridge_edit()
+            return
+        if event.button != 1:
+            return
+        if not self._toolbar_idle():
+            self.bridgeNotice.emit("导航工具栏正在平移/缩放，先退出该模式才能拖动顶点。")
+            return
+        v = self._nearest_bridge_vertex(event)
+        if v is None:
+            return
+        which, idx = v
+        src = self._bridge_lower if which == "lower" else self._bridge_upper
+        if not (0 <= idx < len(src)):
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        self._bridge_drag = {
+            "which": which, "idx": idx, "moved": False,
+            "off_s": src[idx][0] - float(event.xdata),
+            "off_z": src[idx][1] - float(event.ydata),
+        }
+        self._bridge_hover_vertex = v
+        self.refresh()
+
+    def _on_bridge_motion(self, event):
+        if self._bridge_mode is None:
+            return
+        in_axes = (event.inaxes is not None
+                   and event.xdata is not None and event.ydata is not None)
+        if self._bridge_mode == "draw":
+            new_hover = ((float(event.xdata), float(event.ydata))
+                         if in_axes else None)
+            if new_hover != self._bridge_hover:
+                self._bridge_hover = new_hover
+                self.refresh()
+            return
+
+        # ---- 编辑模式 ----
+        if self._bridge_drag is not None:
+            if not in_axes:
+                return
+            d = self._bridge_drag
+            if not d["moved"]:
+                self._bridge_undo.append(([tuple(p) for p in self._bridge_lower],
+                                          [tuple(p) for p in self._bridge_upper]))
+                if len(self._bridge_undo) > 50:
+                    self._bridge_undo.pop(0)
+                d["moved"] = True
+            src = self._bridge_lower if d["which"] == "lower" else self._bridge_upper
+            i = d["idx"]
+            if not (0 <= i < len(src)):
+                return
+            ns = float(event.xdata) + d["off_s"]
+            nz = float(event.ydata) + d["off_z"]
+            # 自由拖动：允许竖直段与回折（几何内核已按一般平面折线支持）
+            src[i] = (ns, nz)
+            self.refresh()
+            return
+        v = self._nearest_bridge_vertex(event)
+        if v != self._bridge_hover_vertex:
+            self._bridge_hover_vertex = v
+            self.refresh()
+
+    def _on_bridge_release(self, event):
+        if self._bridge_mode != "edit" or self._bridge_drag is None:
+            return
+        d = self._bridge_drag
+        self._bridge_drag = None
+        if d["moved"]:
+            self.bridgeEdited.emit(self._bridge_name,
+                                   list(self._bridge_lower),
+                                   list(self._bridge_upper))
+        self.refresh()
+
+    def _nearest_bridge_vertex(self, event) -> tuple[str, int] | None:
+        if event.x is None or event.y is None:
+            return None
+        best: tuple[str, int] | None = None
+        best_d = self.BRIDGE_SNAP_PX
+        for which, pts in (("lower", self._bridge_lower),
+                           ("upper", self._bridge_upper)):
+            if not pts:
+                continue
+            arr = np.asarray(pts, dtype=float)
+            try:
+                scr = self.plot.ax.transData.transform(arr)
+            except Exception:                       # pragma: no cover
+                continue
+            d = np.hypot(scr[:, 0] - event.x, scr[:, 1] - event.y)
+            i = int(np.argmin(d))
+            if float(d[i]) <= best_d:
+                best_d = float(d[i])
+                best = (which, i)
+        return best
+
+    def _bridge_display_items(self):
+        """当前要画的桥涵轮廓：[(名称, 下缘点列, 上缘点列, 是否高亮)]。
+
+        画线/编辑中的桥涵用视图里的工作副本覆盖模型值。
+        """
+        outlines = list(getattr(self.sec, "bridge_outlines", None) or [])
+        mode_name = self._bridge_name if self._bridge_mode is not None else None
+        items = []
+        replaced = False
+        for b in outlines:
+            if mode_name is not None and b.name == mode_name:
+                items.append((b.name, list(self._bridge_lower),
+                              list(self._bridge_upper), True))
+                replaced = True
+            else:
+                items.append((b.name, [tuple(p) for p in b.lower],
+                              [tuple(p) for p in b.upper],
+                              b.name == self._bridge_active))
+        if mode_name is not None and not replaced:
+            items.append((mode_name, list(self._bridge_lower),
+                          list(self._bridge_upper), True))
+        return items
+
+    def _analyze_display_item(self, bname, lower, upper):
+        """按当前显示用点列（工作副本/模型）计算桥涵结果；不完整返回 None。"""
+        if self.sec is None or len(lower) < 2 or len(upper) < 2:
+            return None
+        b = BridgeOutline(name=bname, lower=lower, upper=upper)
+        src_outline = next((x for x in (getattr(self.sec, "bridge_outlines", None) or [])
+                            if x.name == bname), None)
+        if src_outline is not None:
+            b.backwater_ratio = src_outline.backwater_ratio
+        return analyze_outline_for_section(self.sec, b)
+
+    def _draw_bridge_outlines(self, ax):
+        if self.sec is None or not self._bridge_visible:
+            return
+        items = self._bridge_display_items()
+        for bname, lower, upper, active in items:
+            lw = 2.4 if active else 2.0
+            if len(lower) >= 2:
+                ax.plot([p[0] for p in lower], [p[1] for p in lower],
+                        color=COLOR_BRIDGE_LOWER, lw=lw, ls="-", zorder=4.6,
+                        label=f"{bname} 下缘")
+            elif len(lower) == 1:
+                ax.plot([lower[0][0]], [lower[0][1]], ls="none", marker="o",
+                        ms=4.8, color=COLOR_BRIDGE_LOWER, zorder=4.7)
+            if len(upper) >= 2:
+                ax.plot([p[0] for p in upper], [p[1] for p in upper],
+                        color=COLOR_BRIDGE_UPPER, lw=lw, ls="-", zorder=4.6,
+                        label=f"{bname} 上缘")
+            elif len(upper) == 1:
+                ax.plot([upper[0][0]], [upper[0][1]], ls="none", marker="o",
+                        ms=4.8, color=COLOR_BRIDGE_UPPER, zorder=4.7)
+
+            # 结构面积灰色阴影（约 30% 透明）：上下缘线都完整时绘制
+            res = self._analyze_display_item(bname, lower, upper)
+            if res is not None and res.structure_polygons:
+                coll = PolyCollection(
+                    res.structure_polygons, facecolors=COLOR_BRIDGE_FILL,
+                    edgecolors="none", alpha=0.30, zorder=2.8,
+                    antialiased=True)
+                ax.add_collection(coll)
+
+            if self._bridge_mode is not None and bname == self._bridge_name:
+                for pts, color in ((lower, COLOR_BRIDGE_LOWER),
+                                   (upper, COLOR_BRIDGE_UPPER)):
+                    if pts:
+                        ax.plot([p[0] for p in pts], [p[1] for p in pts],
+                                ls="none", marker="o", ms=5.0, mfc="white",
+                                mec=color, mew=1.4, zorder=4.8)
+                hv = self._bridge_hover_vertex
+                if self._bridge_drag is not None:
+                    which = self._bridge_drag.get("which")
+                    vi = self._bridge_drag.get("idx")
+                    src = lower if which == "lower" else upper
+                    if src and 0 <= vi < len(src):
+                        c = (COLOR_BRIDGE_LOWER if which == "lower"
+                             else COLOR_BRIDGE_UPPER)
+                        ax.plot([src[vi][0]], [src[vi][1]], marker="o", ms=9,
+                                color=c, mec="white", mew=1.6, zorder=5.2)
+                elif hv is not None:
+                    src = lower if hv[0] == "lower" else upper
+                    if 0 <= hv[1] < len(src):
+                        c = (COLOR_BRIDGE_LOWER if hv[0] == "lower"
+                             else COLOR_BRIDGE_UPPER)
+                        ax.plot([src[hv[1]][0]], [src[hv[1]][1]], marker="o",
+                                ms=9, color=c, mec="white", mew=1.6, zorder=5.2)
+
+        # 画线中的橡皮筋预览
+        if self._bridge_mode == "draw" and self._bridge_hover is not None:
+            phase = self._bridge_phase
+            pts = self._bridge_lower if phase == "lower" else self._bridge_upper
+            color = (COLOR_BRIDGE_LOWER if phase == "lower"
+                     else COLOR_BRIDGE_UPPER)
+            if pts:
+                last = pts[-1]
+                ax.plot([last[0], self._bridge_hover[0]],
+                        [last[1], self._bridge_hover[1]],
+                        color=color, lw=1.2, ls="--", alpha=0.85, zorder=4.55)
+            ax.plot([self._bridge_hover[0]], [self._bridge_hover[1]],
+                    marker="+", ms=8, color=color, mew=1.2, zorder=4.9)
+
+    def _bridge_info_lines(self) -> list[str]:
+        """信息框里的桥涵面积行（含当前画线中的工作副本）。"""
+        out: list[str] = []
+        if self.sec is None or not self._bridge_visible:
+            return out
+        for bname, lower, upper, _active in self._bridge_display_items():
+            if len(lower) < 2 or len(upper) < 2:
+                if self._bridge_mode == "draw" and bname == self._bridge_name:
+                    out.append(f"桥涵「{bname}」：绘制中…")
+                continue
+            r = self._analyze_display_item(bname, lower, upper)
+            if r is None:
+                continue
+            out.append(
+                f"桥涵「{bname}」：S上={r.s_upper:.2f}  S下={r.s_lower:.2f}  "
+                f"S结构={r.s_structure:.2f} m²（{r.span_count} 孔）")
+            for w in r.warnings:
+                out.append(f"  [告警] {w}")
+        return out
+
     # ---------------- 水位 ----------------
     def _reset_level(self, on: bool):
         if not on or self.res is None or self.info is None:
@@ -294,18 +895,42 @@ class SectionView(QWidget):
     # ---------------- 绘制 ----------------
     def refresh(self):
         if self.sec is None:
+            self._view_sec = None
+            self._view_limits = None
             self.plot.draw_placeholder()
             return
 
         sec, res, info = self.sec, self.res, self.info
         H = self._current_level()
         ax = self.plot.ax
+
+        # ---- 视口保持 ----
+        # 同一个断面内的刷新沿用当前坐标范围（含用户手动缩放/平移的结果）：
+        # 画线时鼠标移到边缘，橡皮筋/光标等预览图元会参与 matplotlib 自动定
+        # 范围，若每次刷新都重新自动拟合，画面就会随光标来回伸缩。这里在
+        # clear 前取当前范围、绘制完再恢复，并关闭自动缩放。
+        preserve = False
+        xlim = ylim = None
+        if self._view_sec is sec and self._view_limits is not None:
+            try:
+                cx = tuple(float(v) for v in ax.get_xlim())
+                cy = tuple(float(v) for v in ax.get_ylim())
+                if (all(math.isfinite(v) for v in cx + cy)
+                        and cx[1] > cx[0] and cy[1] > cy[0]):
+                    preserve = True
+                    xlim, ylim = cx, cy
+            except Exception:                       # pragma: no cover
+                preserve = False
+
         ax.clear()
         # 部分 matplotlib 版本里 ax.clear() 不会释放旧 legend 对象；
         # 不显式移除的话「关闭图例」后旧图例还留在画布上。
         if ax.get_legend() is not None:
             ax.get_legend().remove()
         ax.set_axis_on()
+        if not preserve:
+            # 新断面 / 首次绘制：恢复自动拟合，让坐标范围包住整条断面
+            ax.set_autoscale_on(True)
 
         s = np.asarray(sec.s, dtype=float)
         z = np.asarray(sec.z, dtype=float)
@@ -320,6 +945,9 @@ class SectionView(QWidget):
                 ax.plot(bs, bz, color=COLOR_BRIDGE, lw=2.0,
                         ls=BRIDGE_DASHES[k % len(BRIDGE_DASHES)],
                         zorder=4.5, label=f"{bname}（投影）")
+
+        # 手动点画的桥涵轮廓：下缘红、上缘绿，均为实线。
+        self._draw_bridge_outlines(ax)
 
         # 水面填充：用真正的插值交点围出过水区域。
         # 曾用 fill_between(s, minimum(z,H), H, where=z<=H)——minimum 会把岸上地形
@@ -356,6 +984,9 @@ class SectionView(QWidget):
                f"过水面积 A={A:.2f} m²\n"
                f"湿周 P={P:.2f} m\n"
                f"顶宽 B={B:.2f} m")
+        bridge_lines = self._bridge_info_lines()
+        if bridge_lines:
+            txt += "\n" + "\n".join(bridge_lines)
 
         ax.text(0.015, 0.97, txt, transform=ax.transAxes, va="top", ha="left",
                 fontsize=10, color="#2C2C2A",
@@ -386,6 +1017,17 @@ class SectionView(QWidget):
                        else bool(getattr(cfg, "show_legend", True)))
         if show_legend:
             ax.legend(fontsize=9, loc="best", framealpha=0.9)
+        if preserve:
+            ax.set_xlim(*xlim)
+            ax.set_ylim(*ylim)
+            ax.set_autoscale_on(False)
+            self._view_limits = (xlim, ylim)
+        else:
+            ax.set_autoscale_on(True)
+        self._view_sec = sec
+        # 记录本次生效范围，供下一次刷新恢复（含用户缩放/平移后的新范围）
+        self._view_limits = (tuple(float(v) for v in ax.get_xlim()),
+                             tuple(float(v) for v in ax.get_ylim()))
         self.lbl_level.setText(f"预览水位: {H:.2f} m")
         self.plot.redraw()
 

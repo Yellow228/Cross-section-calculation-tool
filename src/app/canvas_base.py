@@ -30,6 +30,9 @@ COLOR_ZONE = "#B5D4F4"       # 分区底色带
 COLOR_WARN = "#E24B4A"       # 异常段
 COLOR_PICK = "#378ADD"       # 拾取 / 编辑时的高亮
 COLOR_BRIDGE = "#C2185B"     # 桥断面（投影）：玫红虚线，不填充
+COLOR_BRIDGE_LOWER = "#D93025"   # 手动桥涵：下缘线（红实线）
+COLOR_BRIDGE_UPPER = "#1E8E3E"   # 手动桥涵：上缘线（绿实线）
+COLOR_BRIDGE_FILL = "#808080"    # 手动桥涵：结构面积灰色阴影（约 30% 透明度）
 
 
 class MplCanvas(FigureCanvasQTAgg):
