@@ -1017,25 +1017,32 @@ class TestShowBridgeOutlinesSetting(unittest.TestCase):
 
 
 class TestBridgeDamExport(unittest.TestCase):
-    """「桥坝信息表」CSV：桥涵(A)与坝(B)合为一张表，列与格式固定。"""
+    """「桥坝信息表」CSV：按纵断面线（组）分文件导出，桥涵(A)与坝(B)同表。"""
+
+    def _line(self, line_name="L1", slope=0.02,
+              bridge_name="桥涵1", dam_name="坝1"):
+        s = [float(i) for i in range(11)]
+        sec_name = f"{line_name}-1"
+        sec = Section(name=sec_name, x=s, y=[0.0] * 11, s=s, z=[0.0] * 11,
+                      params=SectionParams(sec_name, slope, 0.03, 10.0))
+        sec.thalweg_manual = 5
+        if bridge_name:
+            sec.bridge_outlines = [BridgeOutline(
+                bridge_name, [(2, 3), (8, 3)], [(1, 5.5), (9, 5.5)])]
+        if dam_name:
+            sec.dam_outlines = [DamOutline(dam_name, [(2, 6), (8, 6)])]
+        return ProfileLine(line_name, [sec])
 
     def _project(self, slope=0.02):
-        s = [float(i) for i in range(11)]
-        sec = Section(name="S1", x=s, y=[0.0] * 11, s=s, z=[0.0] * 11,
-                      params=SectionParams("S1", slope, 0.03, 10.0))
-        sec.thalweg_manual = 5
-        sec.bridge_outlines = [BridgeOutline(
-            "桥涵1", [(2, 3), (8, 3)], [(1, 5.5), (9, 5.5)])]
-        sec.dam_outlines = [DamOutline("坝1", [(2, 6), (8, 6)])]
-        return Project(profile_lines=[ProfileLine("L1", [sec])])
+        return Project(profile_lines=[self._line("L1", slope)])
 
     def test_csv_header_rows_and_formats(self):
         import csv as _csv
         import tempfile
-        proj = self._project()
+        line = self._project().profile_lines[0]
         with tempfile.TemporaryDirectory() as td:
-            p = os.path.join(td, "桥坝信息表.csv")
-            n = exporter.export_bridge_dam_csv(p, proj, Config())
+            p = os.path.join(td, "L1桥坝信息表.csv")
+            n = exporter.export_bridge_dam_csv(p, line, Config())
             self.assertEqual(n, 2)
             raw = open(p, "rb").read()
             self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))  # UTF-8 BOM
@@ -1066,10 +1073,10 @@ class TestBridgeDamExport(unittest.TestCase):
     def test_uncomputable_fields_are_blank(self):
         import csv as _csv
         import tempfile
-        proj = self._project(slope=float("nan"))
+        line = self._project(slope=float("nan")).profile_lines[0]
         with tempfile.TemporaryDirectory() as td:
-            p = os.path.join(td, "桥坝信息表.csv")
-            exporter.export_bridge_dam_csv(p, proj, Config())
+            p = os.path.join(td, "L1桥坝信息表.csv")
+            exporter.export_bridge_dam_csv(p, line, Config())
             with open(p, encoding="utf-8-sig", newline="") as f:
                 rows = list(_csv.reader(f))
         # 比降缺失：雍水水面比降 / 长度 / 库容写空；沟宽沟深与几何面积照算
@@ -1080,23 +1087,54 @@ class TestBridgeDamExport(unittest.TestCase):
             self.assertNotEqual(row[5], "")
         self.assertEqual(rows[1][8], "59%")
 
-    def test_export_all_option_writes_single_table(self):
-        import tempfile
-        proj = self._project()
-        sec = proj.profile_lines[0].sections[0]
-        res, info = solve_section(sec, Config())
+    def _opts(self):
         opts = {k: False for k in (
             "inundation", "rating", "endpoint", "endpoint_html",
             "range_raised", "range_design", "disaster", "hydro1d",
             "hydro_range")}
         opts["bridge_dam"] = True
+        return opts
+
+    def test_export_all_splits_by_profile_line(self):
+        """与其它 CSV 一致：多组时每组一个子目录 <线名>/<线名>桥坝信息表.csv。"""
+        import csv as _csv
+        import tempfile
+        l1 = self._line("L1", bridge_name="桥涵1", dam_name="坝1")
+        l2 = self._line("L2", bridge_name="桥涵2", dam_name="坝2")
+        proj = Project(profile_lines=[l1, l2])
+        results, infos = {}, {}
+        for ln in proj.profile_lines:
+            sec = ln.sections[0]
+            results[sec.name], infos[sec.name] = solve_section(sec, Config())
+        with tempfile.TemporaryDirectory() as td:
+            written = exporter.export_all(
+                proj, results, infos, Config(), out_dir=td,
+                options=self._opts())
+            self.assertEqual(len(written), 2)
+            p1 = os.path.join(td, "L1", "L1桥坝信息表.csv")
+            p2 = os.path.join(td, "L2", "L2桥坝信息表.csv")
+            self.assertEqual(written, [p1, p2])
+            self.assertFalse(os.path.exists(os.path.join(td, "桥坝信息表.csv")))
+            with open(p1, encoding="utf-8-sig", newline="") as f:
+                rows1 = list(_csv.reader(f))
+            with open(p2, encoding="utf-8-sig", newline="") as f:
+                rows2 = list(_csv.reader(f))
+        self.assertEqual([r[0] for r in rows1[1:]], ["桥涵1", "坝1"])
+        self.assertEqual([r[0] for r in rows2[1:]], ["桥涵2", "坝2"])
+
+    def test_export_all_single_line_in_root_with_line_name(self):
+        """只有一个组时不建子目录，直接写在导出根目录 <线名>桥坝信息表.csv。"""
+        import tempfile
+        proj = self._project()
+        sec = proj.profile_lines[0].sections[0]
+        res, info = solve_section(sec, Config())
         with tempfile.TemporaryDirectory() as td:
             written = exporter.export_all(
                 proj, {sec.name: res}, {sec.name: info}, Config(),
-                out_dir=td, options=opts)
-            self.assertEqual(len(written), 1)
-            self.assertTrue(written[0].endswith("桥坝信息表.csv"))
-            self.assertTrue(os.path.isfile(os.path.join(td, "桥坝信息表.csv")))
+                out_dir=td, options=self._opts())
+            expected = os.path.join(td, "L1桥坝信息表.csv")
+            self.assertEqual(written, [expected])
+            self.assertTrue(os.path.isfile(expected))
 
 
 class TestExporter(unittest.TestCase):

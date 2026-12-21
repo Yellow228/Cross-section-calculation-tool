@@ -20,8 +20,7 @@ from core import params as P
 from core import project_io
 from core import slope as slope_mod
 from core.config import Config
-from core.exporter import (COORD_SYSTEMS, export_all,
-                           export_bridge_dam_csv)
+from core.exporter import COORD_SYSTEMS, export_all
 from core.model import Project, SectionResult, TerrainInfo
 from core.reader import load_folder
 from core.solver import solve_section
@@ -176,8 +175,6 @@ class MainWindow(QMainWindow):
         self.dlg_bridge_outline.visibilityChanged.connect(
             self._on_bridge_visibility_changed)
         self.dlg_bridge_outline.groupChanged.connect(self._on_manual_group_changed)
-        self.dlg_bridge_outline.exportRequested.connect(
-            self._export_bridge_dam_csv)
 
         # 坝信息窗口：本组手动点画的坝（只有坝顶线）与面积统计
         self.dlg_dam = DamDialog(self)
@@ -189,7 +186,6 @@ class MainWindow(QMainWindow):
         self.dlg_dam.ratioChanged.connect(self._on_dam_ratio_changed)
         self.dlg_dam.visibilityChanged.connect(self._on_dam_visibility_changed)
         self.dlg_dam.groupChanged.connect(self._on_manual_group_changed)
-        self.dlg_dam.exportRequested.connect(self._export_bridge_dam_csv)
 
         self.dlg_settings.changed.connect(self._on_settings_changed)
         self.dlg_settings.thresholdsChanged.connect(self._on_thresholds_changed)
@@ -2326,33 +2322,12 @@ class MainWindow(QMainWindow):
             f"已按地理位置写入 {len(rows)} 个断面的设计流量（其中 {changed} 个断面的值发生变化）。")
 
     # ---------------- 导出 ----------------
-    def _export_bridge_dam_csv(self):
-        """导出「桥坝信息表.csv」：整个工程的所有桥涵（A）与坝（B）合成一张表。"""
-        if self.project is None:
-            QMessageBox.information(self, "提示", "请先载入数据。")
-            return
-        # 若当前正在编辑顶点，先结束编辑（剪切两端并写回），保证导出的是最新线形
-        self._finish_bridge_edit_before_switch()
-        start = os.path.join(self.cfg.output_dir or app_root(), "桥坝信息表.csv")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出桥坝信息表", start, "CSV 文件 (*.csv)")
-        if not path:
-            return
-        try:
-            n = export_bridge_dam_csv(path, self.project, self.cfg)
-        except Exception as e:
-            QMessageBox.critical(self, "导出失败", f"{e}\n\n{traceback.format_exc()}")
-            return
-        self.lbl_status.setText(f"桥坝信息表已导出到：{path}（共 {n} 行）")
-        if n == 0:
-            QMessageBox.information(
-                self, "导出完成",
-                f"已生成表头，但当前工程没有桥涵或坝数据。\n{path}")
-
     def _export(self):
         if self.project is None:
             QMessageBox.information(self, "提示", "请先载入数据。")
             return
+        # 若正在编辑桥涵/坝顶点，先结束编辑（剪切两端并写回），保证导出的是最新线形
+        self._finish_bridge_edit_before_switch()
 
         # 先弹窗让用户选择要导出的文件种类
         dlg = ExportOptionsDialog(self)

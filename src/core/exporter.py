@@ -329,47 +329,49 @@ def _bd_ratio_pct(value) -> str:
     return f"{x * 100.0:.0f}%"
 
 
-def bridge_dam_rows(project: Project) -> list[list[str]]:
-    """汇总整个工程所有桥涵（A）与坝（B）的桥坝信息表数据行。
+def bridge_dam_rows(line: ProfileLine) -> list[list[str]]:
+    """汇总一条纵断面线（一组）所有断面的桥涵（A）与坝（B）数据行。
 
     每个断面内先列桥涵（A）再列坝（B）；「断面形态」固定为 E。
     """
     rows: list[list[str]] = []
-    for line in (getattr(project, "profile_lines", None) or []):
-        for sec in (getattr(line, "sections", None) or []):
-            for b in (getattr(sec, "bridge_outlines", None) or []):
-                res = analyze_outline_for_section(sec, b)
-                rows.append([
-                    b.name, "A",
-                    _bd_num(res.trench_width, 2),
-                    _bd_num(res.trench_depth, 2),
-                    "E",
-                    _bd_num(res.section_area, 2),
-                    _bd_num(res.backwater_slope, 5),
-                    _bd_num(res.backwater_length, 2),
-                    _bd_ratio_pct(res.blockage_ratio),
-                    _bd_num(res.storage, 3),
-                ])
-            for d in (getattr(sec, "dam_outlines", None) or []):
-                res = analyze_dam_for_section(sec, d)
-                rows.append([
-                    d.name, "B",
-                    _bd_num(res.trench_width, 2),
-                    _bd_num(res.trench_depth, 2),
-                    "E",
-                    _bd_num(res.section_area, 2),
-                    _bd_num(res.backwater_slope, 5),
-                    _bd_num(res.backwater_length, 2),
-                    _bd_ratio_pct(res.blockage_ratio),
-                    _bd_num(res.storage, 3),
-                ])
+    for sec in (getattr(line, "sections", None) or []):
+        for b in (getattr(sec, "bridge_outlines", None) or []):
+            res = analyze_outline_for_section(sec, b)
+            rows.append([
+                b.name, "A",
+                _bd_num(res.trench_width, 2),
+                _bd_num(res.trench_depth, 2),
+                "E",
+                _bd_num(res.section_area, 2),
+                _bd_num(res.backwater_slope, 5),
+                _bd_num(res.backwater_length, 2),
+                _bd_ratio_pct(res.blockage_ratio),
+                _bd_num(res.storage, 3),
+            ])
+        for d in (getattr(sec, "dam_outlines", None) or []):
+            res = analyze_dam_for_section(sec, d)
+            rows.append([
+                d.name, "B",
+                _bd_num(res.trench_width, 2),
+                _bd_num(res.trench_depth, 2),
+                "E",
+                _bd_num(res.section_area, 2),
+                _bd_num(res.backwater_slope, 5),
+                _bd_num(res.backwater_length, 2),
+                _bd_ratio_pct(res.blockage_ratio),
+                _bd_num(res.storage, 3),
+            ])
     return rows
 
 
-def export_bridge_dam_csv(path: str, project: Project,
+def export_bridge_dam_csv(path: str, line: ProfileLine,
                           cfg: Optional[Config] = None) -> int:
-    """导出「桥坝信息表」CSV：桥涵与坝合为一张表，返回数据行数。
+    """导出**一条纵断面线（一组）**的「桥坝信息表」CSV，返回数据行数。
 
+    桥涵与坝合为同一张表，与其它按线导出的 CSV 一致：多组时由 `export_all`
+    写到 `out_dir/<线名>/<线名>桥坝信息表.csv`，单组时直接写在导出根目录
+    `out_dir/<线名>桥坝信息表.csv`。
     列：名称、类型（桥 A / 坝 B）、沟宽、沟深、断面形态（全部 E）、断面面积、
     雍水水面比降、雍水深泓线长度、阻水面积比、库容。沟宽/沟深/断面面积/
     长度保留 2 位小数，比降 5 位小数，阻水面积比按整数百分比（如 68%），
@@ -377,7 +379,7 @@ def export_bridge_dam_csv(path: str, project: Project,
     `cfg.csv_encoding`（默认 UTF-8 带 BOM）。
     """
     encoding = getattr(cfg, "csv_encoding", "utf-8-sig") if cfg is not None else "utf-8-sig"
-    rows = bridge_dam_rows(project)
+    rows = bridge_dam_rows(line)
     with open(path, "w", encoding=encoding, newline="") as f:
         w = csv.writer(f)
         w.writerow(BRIDGE_DAM_HEADER)
@@ -423,7 +425,7 @@ def export_all(project: Project,
       'disaster': 成灾水位坐标.csv
       'hydro1d': 一维水面线要素表.csv
       'hydro_range': 一维水面线淹没范围坐标.csv（桌面默认不导出）
-      'bridge_dam': 桥坝信息表.csv（整个工程一张表：桥=A、坝=B、断面形态=E）
+      'bridge_dam': <线名>桥坝信息表.csv（按纵断面线每组一张；桥=A、坝=B、断面形态=E）
 
     如果 options 为 None，默认全部导出（如果 cfg 及 line 允许的话）。
     """
@@ -485,6 +487,15 @@ def export_all(project: Project,
             export_disaster_csv(p6, secs, res_list, info_list, cfg)
             written.append(p6)
 
+        if options.get('bridge_dam', False):
+            p_bd = os.path.join(line_dir, f"{line.name}桥坝信息表.csv")
+            try:
+                export_bridge_dam_csv(p_bd, line, cfg)
+                written.append(p_bd)
+            except Exception as e:
+                if warnings is not None:
+                    warnings.append(f"{line.name}: 桥坝信息表导出失败（{e}）")
+
         # 一维推算：两个导出项共用**一次**重算（每线只跑一遍推算）
         need_hydro = (options.get('hydro1d', True)
                       or options.get('hydro_range', False))
@@ -530,15 +541,5 @@ def export_all(project: Project,
                         if warnings is not None:
                             warnings.append(
                                 f"{line.name}: 一维水面线淹没范围坐标导出失败（{e}）")
-
-    # 桥坝信息表：整个工程汇总为一张表，写在导出根目录（不按纵断面线拆分）
-    if options.get('bridge_dam', False):
-        p_bd = os.path.join(out_dir, "桥坝信息表.csv")
-        try:
-            export_bridge_dam_csv(p_bd, project, cfg)
-            written.append(p_bd)
-        except Exception as e:
-            if warnings is not None:
-                warnings.append(f"桥坝信息表导出失败（{e}）")
 
     return written
