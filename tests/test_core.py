@@ -1227,6 +1227,30 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(empty, [[0, 9]])
         self.assertEqual(no_bounds, [])
 
+    def test_section_html_tick_labels_keep_trailing_zeros(self):
+        """回归：整数刻度文本不能把末尾的 0 去掉（10 -> 1、750 -> 75）。
+
+        以前 `_tick_labels` 对 nd == 0 也做 `rstrip("0")`，导致横断面预览图
+        坐标轴整数刻度的数字缺 0；只有带小数位时才允许去尾零。
+        """
+        from core.section_html import _tick_labels
+
+        # nd == 0：尾零必须保留
+        got = _tick_labels([0.0, 10.0, 20.0, 100.0, 750.0, 1000.0], 10.0)
+        self.assertEqual([t for _, t in got],
+                         ["0", "10", "20", "100", "750", "1000"])
+        self.assertEqual(_tick_labels([100.0, 200.0], 5.0)[0][1], "100")
+        self.assertEqual(_tick_labels([0.0, 1.0, 2.0], 1.0),
+                         [[0.0, "0"], [1.0, "1"], [2.0, "2"]])
+        # nd == 1：去掉多余小数零，但整数尾零保留
+        self.assertEqual([t for _, t in _tick_labels([750.0, 750.5, 10.0], 0.5)],
+                         ["750", "750.5", "10"])
+        # nd == 2
+        self.assertEqual([t for _, t in _tick_labels([10.0, 10.25, 0.1], 0.05)],
+                         ["10", "10.25", "0.1"])
+        # 值本身仍为数值（供 JS 定位用），只有文本被格式化
+        self.assertEqual(got[1][0], 10.0)
+
     def test_export_default_is_survey_system(self):
         """默认导出坐标系 = 测量坐标系：X 写 sec.x（北）、Y 写 sec.y（东）。
 

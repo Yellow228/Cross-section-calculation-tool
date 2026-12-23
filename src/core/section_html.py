@@ -190,9 +190,19 @@ def _ticks(lo: float, hi: float, target: int = 8) -> tuple[list[float], float]:
 
 
 def _tick_labels(vals: list[float], step: float) -> list[list[Any]]:
-    """[(值, 文本)]，文本去掉多余小数位。"""
+    """[(值, 文本)]，文本去掉多余小数位。
+
+    ⚠ 只有带小数位（nd > 0）才能 `rstrip("0")`：整数步长（nd == 0）时
+    `"10".rstrip("0")` 会变成 `"1"`、`"750"` 会变成 `"75"`，刻度数字莫名缺 0。
+    """
     nd = 0 if step >= 1 else (1 if step >= 0.1 else 2)
-    return [[v, f"{v:.{nd}f}".rstrip("0").rstrip(".")] for v in vals]
+    out: list[list[Any]] = []
+    for v in vals:
+        txt = f"{v:.{nd}f}"
+        if nd > 0:
+            txt = txt.rstrip("0").rstrip(".")
+        out.append([v, txt])
+    return out
 
 
 def _norm_zones(info: TerrainInfo, n: int) -> tuple[list[list[int]], list[int]]:
