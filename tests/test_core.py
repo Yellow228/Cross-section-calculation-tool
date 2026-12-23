@@ -23,7 +23,9 @@ from core.rating import compute_rating_curve, hvec_row_counts, matlab_colon
 from core.solver import solve_section
 from core.terrain import analyze_terrain
 from core.chainage import chainage_at_distance, compute_chainage, rebase_chainage
-from core.model import ProfileData, ProfileLine, Project, HydroConfig
+from core.model import (HYDRO_MAX_ITER_DEFAULT, HYDRO_MAX_ITER_MAX,
+                        HYDRO_MAX_ITER_MIN, HydroConfig, ProfileData,
+                        ProfileLine, Project, clamp_max_iter)
 from core.reader import (_dedupe_names, blocks_to_sections, classify,
                          detect_xy_order, split_blocks)
 from core.spatial import assign_by_intersection, find_intersection, segment_intersection
@@ -554,6 +556,108 @@ class TestLossCoefficients(unittest.TestCase):
         # 旧工程没有这两个键时，读出来是默认值
         self.assertEqual(hc.c_contract, 0.1)
         self.assertEqual(hc.c_expand, 0.3)
+
+
+class TestHydroMaxIter(unittest.TestCase):
+    """一维水面线迭代次数：按组可调，默认 40，脏值回退/夹取。"""
+
+    @staticmethod
+    def _line() -> ProfileLine:
+        def rect(name, width, z_bed, y0):
+            return Section(
+                name=name, x=[0.0, 0.0, width, width], y=[y0] * 4,
+                s=[0.0, 0.01, width + 0.01, width + 0.02],
+                z=[z_bed + 12.0, z_bed, z_bed, z_bed + 12.0],
+                params=SectionParams(name=name, slope=0.001,
+                                     roughness=0.03, design_q=300.0))
+
+        secs = [rect("S1", 40, 100.0, 0.0),
+                rect("S2", 120, 99.9, 150.0),
+                rect("S3", 80, 99.8, 300.0)]
+        return ProfileLine(name="L1", sections=secs,
+                           chainage=[0.0, 100.0, 200.0])
+
+    def test_default_and_clamp(self):
+        self.assertEqual(HYDRO_MAX_ITER_DEFAULT, 40)
+        self.assertEqual(HydroConfig().max_iter, 40)
+        self.assertEqual(HYDRO_MAX_ITER_MIN, 5)
+        self.assertEqual(HYDRO_MAX_ITER_MAX, 500)
+        # 非法值回退默认
+        for bad in (None, float("nan"), "abc", [1], float("inf")):
+            self.assertEqual(clamp_max_iter(bad), 40, bad)
+        # 超范围夹取
+        self.assertEqual(clamp_max_iter(0), 5)
+        self.assertEqual(clamp_max_iter(-20), 5)
+        self.assertEqual(clamp_max_iter(1), 5)
+        self.assertEqual(clamp_max_iter(9999), 500)
+        # 合法值保留（浮点四舍五入取整）
+        self.assertEqual(clamp_max_iter(40), 40)
+        self.assertEqual(clamp_max_iter(7.6), 8)
+        self.assertEqual(clamp_max_iter("25"), 25)
+
+    def test_max_iter_reaches_engine(self):
+        """配置里的迭代次数必须真的传到 SteadyProfile，而不是还停在默认 40。"""
+        from unittest.mock import patch
+
+        import raslite
+        from core.hydro1d import compute_line_profile
+
+        captured = {}
+
+        class FakeProfile:
+            def __init__(self, **kw):
+                captured.update(kw)
+
+            def run(self):
+                return []
+
+        line = self._line()
+        base = dict(regime="subcritical", boundary_kind="normal",
+                    boundary_value=float("nan"))
+        with patch.object(raslite, "SteadyProfile", FakeProfile):
+            compute_line_profile(line, Config(), HydroConfig(max_iter=7, **base))
+            self.assertEqual(captured["max_iter"], 7)
+            # 脏值 0 在传给引擎前先夹到下限
+            compute_line_profile(line, Config(), HydroConfig(max_iter=0, **base))
+            self.assertEqual(captured["max_iter"], 5)
+
+    def test_engine_rejects_too_small_max_iter(self):
+        from raslite import CrossSection, SteadyProfile
+
+        cs = CrossSection(name="S1", points=[(0.0, 0.0), (10.0, 0.0)],
+                          bank_left=0.0, bank_right=10.0, n_main=0.03)
+        cs.chainage = 0.0
+        self.assertEqual(SteadyProfile([cs], 10.0).max_iter, 40)
+        self.assertEqual(SteadyProfile([cs], 10.0, max_iter=80).max_iter, 80)
+        with self.assertRaises(ValueError):
+            SteadyProfile([cs], 10.0, max_iter=2)
+        with self.assertRaises(ValueError):
+            SteadyProfile([cs], 10.0, max_iter="abc")
+
+    def test_project_roundtrip_and_old_project_default(self):
+        line = self._line()
+        line.hydro_config = HydroConfig(loss_overrides={"S2": (0.25, 0.45)},
+                                        max_iter=123)
+        proj = Project(profile_lines=[line])
+        data = project_io.project_to_dict(proj, Config())
+        hc_dict = data["profile_lines"][0]["hydro1d"]
+        self.assertEqual(hc_dict["max_iter"], 123)
+
+        back, _, _ = project_io.dict_to_project(data)
+        hc = back.profile_lines[0].hydro_config
+        self.assertEqual(hc.max_iter, 123)
+        self.assertEqual(hc.loss_overrides, {"S2": (0.25, 0.45)})
+
+        # 旧工程（没有 max_iter 键）-> 默认 40
+        hc_dict.pop("max_iter")
+        old, _, _ = project_io.dict_to_project(data)
+        self.assertEqual(old.profile_lines[0].hydro_config.max_iter, 40)
+
+        # 手改坏了的工程文件 -> 脏值回退/夹取，不抛异常
+        for raw, expect in (("oops", 40), (0, 5), (9999, 500), (None, 40)):
+            hc_dict["max_iter"] = raw
+            p, _, _ = project_io.dict_to_project(data)
+            self.assertEqual(p.profile_lines[0].hydro_config.max_iter, expect, raw)
 
 
 class TestProfileViewX(unittest.TestCase):

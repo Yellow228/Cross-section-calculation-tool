@@ -110,6 +110,14 @@ class SteadyProfile:
             raise ValueError("regime 必须为 subcritical / supercritical / mixed")
         if sbar_method not in SBAR_METHODS:
             raise ValueError(f"sbar_method 必须为 {SBAR_METHODS}")
+        # 试值1、试值2 之后才进入割线法循环 (range(max_iter - 2))，
+        # max_iter < 3 时一次迭代都不做就直接退化临界水深，没有意义
+        try:
+            max_iter = int(max_iter)
+        except (TypeError, ValueError):
+            raise ValueError(f"max_iter 必须为整数, 收到 {max_iter!r}")
+        if max_iter < 3:
+            raise ValueError(f"max_iter 至少为 3 (当前 {max_iter})")
         for s in sections:
             if not hasattr(s, "chainage"):
                 raise TypeError(f"断面 {s.name} 缺少 chainage 属性 (沿流向里程)")

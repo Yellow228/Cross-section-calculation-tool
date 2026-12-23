@@ -372,6 +372,24 @@ class ProfileLine:
     bridge_links: dict = field(default_factory=dict)
 
 
+#: 一维水面线迭代次数：默认 40（对齐 HEC-RAS），允许用户按组设置的范围。
+HYDRO_MAX_ITER_DEFAULT = 40
+HYDRO_MAX_ITER_MIN = 5
+HYDRO_MAX_ITER_MAX = 500
+
+
+def clamp_max_iter(value) -> int:
+    """把迭代次数收敛到合法整数范围；非法值（None/NaN/字符串）回退默认。"""
+    try:
+        x = float(value)
+        if x != x:                      # NaN
+            return HYDRO_MAX_ITER_DEFAULT
+        v = int(round(x))
+    except (TypeError, ValueError, OverflowError):
+        return HYDRO_MAX_ITER_DEFAULT
+    return max(HYDRO_MAX_ITER_MIN, min(HYDRO_MAX_ITER_MAX, v))
+
+
 @dataclass
 class HydroConfig:
     regime: str = "subcritical"          # subcritical / supercritical / mixed
@@ -380,6 +398,11 @@ class HydroConfig:
     q_override: Optional[float] = None   # 覆盖设计流量；None=用 design_q
     downstream_kind: str = "lowest"      # lowest / first / last / name
     downstream_name: Optional[str] = None  # kind=="name" 时生效
+
+    # 标准步进迭代的最大次数（单断面最多做 max_iter 次水力计算：
+    # 2 次初试 + max_iter-2 次割线法；未收敛时退化为临界水深并告警）。
+    # 默认 40 对齐 HEC-RAS，可在「一维水面线推算」窗口按组手动调整。
+    max_iter: int = 40
 
     # ---------------- 局部水头损失（收缩 / 扩张）----------------
     # 线级默认：`loss_overrides` 里没有单独指定的断面，都用这两个值。

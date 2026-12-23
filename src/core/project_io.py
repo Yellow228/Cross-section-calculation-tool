@@ -34,8 +34,9 @@ from datetime import datetime
 from typing import Optional
 
 from .config import Config
-from .model import (BridgeOutline, DamOutline, ProfileData, ProfileLine,
-                    Project, Section, SectionParams)
+from .model import (HYDRO_MAX_ITER_DEFAULT, BridgeOutline, DamOutline,
+                    ProfileData, ProfileLine, Project, Section, SectionParams,
+                    clamp_max_iter)
 
 FORMAT_ID = "duanmian-project"
 # v2：断面新增「手动覆盖」字段（深泓点 / 分区边界 / 成灾水位），见 model.Section。
@@ -450,6 +451,7 @@ def project_to_dict(project: Project, cfg: Config,
                 "c_contract": hc.c_contract,
                 "c_expand": hc.c_expand,
                 "loss_overrides": _loss_overrides_to_dict(hc.loss_overrides),
+                "max_iter": hc.max_iter,
             }
         lines.append(line_dict)
 
@@ -507,7 +509,9 @@ def dict_to_project(data: dict) -> tuple[Project, Config, dict]:
                 downstream_name=hc.get("downstream_name"),
                 c_contract=hc.get("c_contract", 0.1),
                 c_expand=hc.get("c_expand", 0.3),
-                loss_overrides=_loss_overrides_from_dict(hc.get("loss_overrides"))
+                loss_overrides=_loss_overrides_from_dict(hc.get("loss_overrides")),
+                # 旧工程缺该键 -> 默认 40；脏值收敛到合法区间，不因一个数打不开文件
+                max_iter=clamp_max_iter(hc.get("max_iter", HYDRO_MAX_ITER_DEFAULT)),
             )
         else:
             line.hydro_config = HydroConfig()

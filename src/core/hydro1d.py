@@ -1,7 +1,8 @@
 import math
 from typing import Optional
 
-from .model import ProfileLine, Section, HydroConfig, HydroResult
+from .model import (HYDRO_MAX_ITER_DEFAULT, HydroConfig, HydroResult,
+                    ProfileLine, Section, clamp_max_iter)
 from .terrain import analyze_terrain, TerrainInfo
 from .config import Config
 
@@ -232,11 +233,14 @@ def compute_line_profile(line: ProfileLine, cfg: Config, hydro: HydroConfig) -> 
                         else line.sections[sorted_items[0]])
         boundary_tuple = _boundary(hydro, boundary_sec, q_val, warnings_out)
 
+    # 迭代次数按组配置（默认 40，对齐 HEC-RAS）；脏值在此收敛到合法范围
+    max_iter = clamp_max_iter(getattr(hydro, "max_iter", HYDRO_MAX_ITER_DEFAULT))
     profile = SteadyProfile(
         sections=cross_sections,
         q=q_val,
         regime=hydro.regime,
-        boundary=boundary_tuple
+        boundary=boundary_tuple,
+        max_iter=max_iter,
     )
 
     ras_results = profile.run()

@@ -7,12 +7,16 @@
   信号携带线索引，主窗口不再用闭包捕获打开时的行号
   （旧实现切线后点推算会把结果写到错误的线上）。
 """
+from dataclasses import replace
+
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QLineEdit, QPushButton, QFormLayout
+    QLineEdit, QPushButton, QFormLayout, QSpinBox
 )
 from PySide6.QtCore import Signal
-from core.model import HydroConfig, Project
+from core.model import (HYDRO_MAX_ITER_DEFAULT, HYDRO_MAX_ITER_MAX,
+                        HYDRO_MAX_ITER_MIN, HydroConfig, Project,
+                        clamp_max_iter)
 
 
 class Hydro1DDialog(QDialog):
@@ -25,7 +29,7 @@ class Hydro1DDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("一维水面线推算")
         self.setModal(False)
-        self.resize(380, 280)
+        self.resize(380, 310)
 
         self.project: Project | None = None
         self.line_index = 0
@@ -74,6 +78,17 @@ class Hydro1DDialog(QDialog):
         self.q_edit.setAccessibleDescription(
             "输入覆盖设计流量的数值，留空使用断面原参数。")
         form_layout.addRow("流量:", self.q_edit)
+
+        self.max_iter_spin = QSpinBox()
+        self.max_iter_spin.setRange(HYDRO_MAX_ITER_MIN, HYDRO_MAX_ITER_MAX)
+        self.max_iter_spin.setSingleStep(1)
+        self.max_iter_spin.setValue(HYDRO_MAX_ITER_DEFAULT)
+        self.max_iter_spin.setSuffix(" 次")
+        self.max_iter_spin.setToolTip(
+            "标准步进法每个断面的最大迭代次数（默认 40，对齐 HEC-RAS）。\n"
+            "调大可减少「迭代未收敛，默认取临界水深」的告警，但难收敛断面算得更慢；\n"
+            "调小会让难收敛断面更快退化为临界水深。只影响一维水面线推算，每组各自设置。")
+        form_layout.addRow("迭代次数:", self.max_iter_spin)
 
         # 下游断面 / 流向
         self.cmb_downstream = QComboBox()
@@ -189,6 +204,8 @@ class Hydro1DDialog(QDialog):
         else:
             self.q_edit.clear()
 
+        self.max_iter_spin.setValue(clamp_max_iter(cfg.max_iter))
+
         self.cmb_downstream.setCurrentIndex(self.ds_kinds.index(cfg.downstream_kind)
             if cfg.downstream_kind in self.ds_kinds else 0)
 
@@ -205,7 +222,14 @@ class Hydro1DDialog(QDialog):
         self._on_downstream_changed(self.cmb_downstream.currentIndex())
 
     def _collect_config(self) -> HydroConfig:
-        """把控件读成 HydroConfig（非法数字按留空处理，不弹错——推算时再校验）。"""
+        """把控件读成 HydroConfig（非法数字按留空处理，不弹错——推算时再校验）。
+
+        以当前组已有的配置为底做 replace：局部损失系数（线级默认与逐断面覆盖）
+        不在本窗口里，不能被这次「推算」顺手重置掉。
+        """
+        ln = self._current_line()
+        base = (ln.hydro_config if ln is not None and ln.hydro_config is not None
+                else HydroConfig())
         val_str = self.boundary_val_edit.text().strip()
         try:
             boundary_value = float(val_str) if val_str else float("nan")
@@ -222,13 +246,15 @@ class Hydro1DDialog(QDialog):
         name = (self.cmb_downstream_sec.currentText().strip()
                 if kind == "name" and self.cmb_downstream_sec.count() > 0 else None)
 
-        return HydroConfig(
+        return replace(
+            base,
             regime=self.regimes[self.regime_combo.currentIndex()],
             boundary_kind=self.b_kinds[self.boundary_kind_combo.currentIndex()],
             boundary_value=boundary_value,
             q_override=q_override,
             downstream_kind=kind,
             downstream_name=name,
+            max_iter=clamp_max_iter(self.max_iter_spin.value()),
         )
 
     # ---------------- 动作 ----------------
